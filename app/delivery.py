@@ -1,0 +1,170 @@
+"""Delivery engine: build the request, sign it, send it, log the result.
+
+The sender is injectable. Production uses urllib from the standard
+library so there is no extra HTTP dependency. Tests pass a fake sender
+and never touch the network.
+"""
+
+import json
+import random
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Callable
+
+from . import retry as retry_policy
+from .signing import SIGNATURE_HEADER, sign_payload
+from .store import Attempt, Delivery, Endpoint, Event, Store, utcnow
+
+TIMEOUT_SECONDS = 10
+MAX_RESPONSE_EXCERPT = 500
+
+
+@dataclass
+class SendResult:
+    status_code: int | None
+    body: str = ""
+    error: str | None = None
+
+
+# sender(url, body_bytes, headers) -> SendResult
+Sender = Callable[[str, bytes, dict], SendResult]
+
+
+def urllib_sender(url: str, body: bytes, headers: dict) -> SendResult:
+    request = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
+            text = response.read(MAX_RESPONSE_EXCERPT).decode("utf-8", "replace")
+            return SendResult(status_code=response.status, body=text)
+    except urllib.error.HTTPError as exc:
+        text = exc.read(MAX_RESPONSE_EXCERPT).decode("utf-8", "replace")
+        return SendResult(status_code=exc.code, body=text)
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return SendResult(status_code=None, error=str(exc))
+
+
+def build_body(event: Event, delivery: Delivery) -> bytes:
+    """Canonical JSON body. Sorted keys, no spaces, so signing is stable."""
+    payload = {
+        "id": event.id,
+        "type": event.type,
+        "created_at": event.created_at.isoformat(),
+        "data": event.payload,
+    }
+    return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+
+
+class DeliveryEngine:
+    def __init__(
+        self,
+        store: Store,
+        sender: Sender | None = None,
+        max_attempts: int = retry_policy.MAX_ATTEMPTS,
+        clock: Callable[[], datetime] | None = None,
+        rng: random.Random | None = None,
+    ) -> None:
+        self.store = store
+        self.sender = sender or urllib_sender
+        self.max_attempts = max_attempts
+        self.clock = clock or utcnow
+        self.rng = rng
+
+    def publish(
+        self, event_type: str, payload: dict, idempotency_key: str | None = None
+    ) -> tuple[Event, list[Delivery], bool]:
+        """Create an event, fan out to matching endpoints, try each once.
+
+        Returns (event, deliveries, created). A repeated idempotency
+        key returns the original event and its deliveries, created=False.
+        """
+        event, created = self.store.create_event(event_type, payload, idempotency_key)
+        if not created:
+            return event, self.store.list_deliveries(event_id=event.id), False
+        deliveries = []
+        for endpoint in self.store.list_endpoints():
+            if endpoint.wants(event.type):
+                delivery = self.store.create_delivery(event.id, endpoint.id)
+                self.attempt(delivery)
+                deliveries.append(delivery)
+        return event, deliveries, True
+
+    def attempt(self, delivery: Delivery) -> Delivery:
+        """Make one delivery attempt and update status and schedule."""
+        endpoint = self.store.get_endpoint(delivery.endpoint_id)
+        event = self.store.get_event(delivery.event_id)
+        if endpoint is None or event is None:
+            delivery.status = "dead_letter"
+            delivery.next_attempt_at = None
+            delivery.updated_at = self.clock()
+            return delivery
+
+        body = build_body(event, delivery)
+        attempt_number = len(delivery.attempts) + 1
+        headers = {
+            "Content-Type": "application/json",
+            "User-Agent": "webhook-delivery-engine/0.1",
+            "X-Webhook-Id": delivery.id,
+            "X-Webhook-Event": event.type,
+            "X-Webhook-Attempt": str(attempt_number),
+            SIGNATURE_HEADER: sign_payload(
+                endpoint.secret, body, timestamp=int(self.clock().timestamp())
+            ),
+        }
+
+        started = time.monotonic()
+        try:
+            result = self.sender(endpoint.url, body, headers)
+        except Exception as exc:  # a broken sender counts as a failed attempt
+            result = SendResult(status_code=None, error=str(exc))
+        duration_ms = int((time.monotonic() - started) * 1000)
+
+        delivery.attempts.append(
+            Attempt(
+                number=attempt_number,
+                attempted_at=self.clock(),
+                status_code=result.status_code,
+                error=result.error,
+                duration_ms=duration_ms,
+                response_excerpt=(result.body or "")[:MAX_RESPONSE_EXCERPT] or None,
+            )
+        )
+        delivery.updated_at = self.clock()
+
+        if result.status_code is not None and 200 <= result.status_code < 300:
+            delivery.status = "delivered"
+            delivery.next_attempt_at = None
+        elif retry_policy.is_exhausted(len(delivery.attempts), self.max_attempts):
+            delivery.status = "dead_letter"
+            delivery.next_attempt_at = None
+        else:
+            delivery.status = "retrying"
+            delivery.next_attempt_at = retry_policy.next_attempt_at(
+                len(delivery.attempts), now=self.clock(), rng=self.rng
+            )
+        return delivery
+
+    def run_due(self, now: datetime | None = None) -> list[Delivery]:
+        """Attempt every retry that is due. Called by a worker or cron."""
+        moment = now or self.clock()
+        due = self.store.due_deliveries(moment)
+        for delivery in due:
+            self.attempt(delivery)
+        return due
+
+    def replay(self, delivery_id: str) -> Delivery | None:
+        """Replay a delivery as a fresh delivery linked to the original.
+
+        Works for dead letter and delivered deliveries alike. The
+        original log stays untouched so history is never rewritten.
+        """
+        original = self.store.get_delivery(delivery_id)
+        if original is None:
+            return None
+        fresh = self.store.create_delivery(
+            original.event_id, original.endpoint_id, replay_of=original.id
+        )
+        self.attempt(fresh)
+        return fresh

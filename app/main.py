@@ -1,0 +1,190 @@
+"""FastAPI app: endpoint registration, event publish, delivery log,
+replay and dead letter views.
+
+Run locally:
+  uvicorn app.main:app --reload
+
+Set WEBHOOK_API_KEY to require an X-API-Key header on every route
+except /health. Leave it unset for local development only.
+"""
+
+import os
+import re
+from urllib.parse import urlparse
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from pydantic import BaseModel, Field
+
+from .delivery import DeliveryEngine, Sender
+from .store import Store
+
+EVENT_TYPE_RE = re.compile(r"^[a-z0-9]+(\.[a-z0-9_]+)*$")
+
+
+class EndpointIn(BaseModel):
+    url: str
+    event_types: list[str] = Field(default_factory=list)
+    secret: str | None = None
+
+
+class EndpointPatch(BaseModel):
+    active: bool | None = None
+    event_types: list[str] | None = None
+
+
+class EventIn(BaseModel):
+    type: str
+    payload: dict = Field(default_factory=dict)
+
+
+def _check_url(url: str) -> None:
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise HTTPException(422, "url must be a valid http or https URL")
+
+
+def _check_event_type(event_type: str) -> None:
+    if not EVENT_TYPE_RE.match(event_type):
+        raise HTTPException(
+            422, "event type must look like order.created (lowercase, dot separated)"
+        )
+
+
+def create_app(
+    store: Store | None = None,
+    sender: Sender | None = None,
+    api_key: str | None = None,
+    max_attempts: int | None = None,
+) -> FastAPI:
+    store = store or Store()
+    engine_kwargs = {}
+    if max_attempts is not None:
+        engine_kwargs["max_attempts"] = max_attempts
+    engine = DeliveryEngine(store, sender=sender, **engine_kwargs)
+    expected_key = api_key if api_key is not None else os.environ.get("WEBHOOK_API_KEY")
+
+    app = FastAPI(title="Webhook Delivery Engine", version="0.1.0")
+    app.state.store = store
+    app.state.engine = engine
+
+    def require_key(x_api_key: str | None = Header(default=None)) -> None:
+        if expected_key and x_api_key != expected_key:
+            raise HTTPException(401, "missing or wrong X-API-Key")
+
+    protected = [Depends(require_key)]
+
+    @app.get("/health")
+    def health():
+        return {"status": "ok"}
+
+    # Endpoints -------------------------------------------------------
+    @app.post("/endpoints", status_code=201, dependencies=protected)
+    def create_endpoint(body: EndpointIn):
+        _check_url(body.url)
+        for event_type in body.event_types:
+            _check_event_type(event_type)
+        if body.secret is not None and len(body.secret) < 16:
+            raise HTTPException(422, "secret must be at least 16 characters")
+        endpoint = store.create_endpoint(body.url, body.event_types, body.secret)
+        # Secret is returned once here so the receiver can store it.
+        # Later reads never include it.
+        return endpoint.public(include_secret=True)
+
+    @app.get("/endpoints", dependencies=protected)
+    def list_endpoints():
+        return [e.public() for e in store.list_endpoints()]
+
+    @app.get("/endpoints/{endpoint_id}", dependencies=protected)
+    def get_endpoint(endpoint_id: str):
+        endpoint = store.get_endpoint(endpoint_id)
+        if endpoint is None:
+            raise HTTPException(404, "endpoint not found")
+        return endpoint.public()
+
+    @app.patch("/endpoints/{endpoint_id}", dependencies=protected)
+    def patch_endpoint(endpoint_id: str, body: EndpointPatch):
+        endpoint = store.get_endpoint(endpoint_id)
+        if endpoint is None:
+            raise HTTPException(404, "endpoint not found")
+        if body.event_types is not None:
+            for event_type in body.event_types:
+                _check_event_type(event_type)
+            endpoint.event_types = body.event_types
+        if body.active is not None:
+            endpoint.active = body.active
+        return endpoint.public()
+
+    @app.delete("/endpoints/{endpoint_id}", status_code=204, dependencies=protected)
+    def delete_endpoint(endpoint_id: str):
+        if not store.delete_endpoint(endpoint_id):
+            raise HTTPException(404, "endpoint not found")
+        return None
+
+    # Events ----------------------------------------------------------
+    @app.post("/events", status_code=202, dependencies=protected)
+    def publish_event(
+        body: EventIn,
+        request: Request,
+        idempotency_key: str | None = Header(default=None),
+    ):
+        _check_event_type(body.type)
+        event, deliveries, created = engine.publish(
+            body.type, body.payload, idempotency_key=idempotency_key
+        )
+        return {
+            "event": event.public(),
+            "created": created,
+            "deliveries": [d.public() for d in deliveries],
+        }
+
+    @app.get("/events/{event_id}", dependencies=protected)
+    def get_event(event_id: str):
+        event = store.get_event(event_id)
+        if event is None:
+            raise HTTPException(404, "event not found")
+        return {
+            "event": event.public(),
+            "deliveries": [d.public() for d in store.list_deliveries(event_id=event_id)],
+        }
+
+    # Deliveries ------------------------------------------------------
+    @app.get("/deliveries", dependencies=protected)
+    def list_deliveries(status: str | None = None, event_id: str | None = None):
+        return [d.public() for d in store.list_deliveries(status=status, event_id=event_id)]
+
+    @app.get("/deliveries/{delivery_id}", dependencies=protected)
+    def get_delivery(delivery_id: str):
+        delivery = store.get_delivery(delivery_id)
+        if delivery is None:
+            raise HTTPException(404, "delivery not found")
+        return delivery.public()
+
+    @app.post("/deliveries/{delivery_id}/replay", status_code=202, dependencies=protected)
+    def replay_delivery(delivery_id: str):
+        fresh = engine.replay(delivery_id)
+        if fresh is None:
+            raise HTTPException(404, "delivery not found")
+        return fresh.public()
+
+    @app.get("/dead-letters", dependencies=protected)
+    def list_dead_letters():
+        return [d.public() for d in store.list_deliveries(status="dead_letter")]
+
+    # Worker ----------------------------------------------------------
+    @app.post("/worker/run-due", dependencies=protected)
+    def run_due():
+        """Attempt every retry that is due now.
+
+        In production a scheduler or background worker calls this on a
+        short interval, or calls DeliveryEngine.run_due directly.
+        """
+        attempted = engine.run_due()
+        return {
+            "attempted": len(attempted),
+            "deliveries": [d.public() for d in attempted],
+        }
+
+    return app
+
+
+app = create_app()

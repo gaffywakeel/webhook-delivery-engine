@@ -1,0 +1,147 @@
+# Webhook Delivery Engine
+
+A small service that sends webhook events to registered endpoints, signs
+every request, retries failures with backoff, keeps a full delivery log,
+and parks exhausted deliveries in a dead letter state where they can be
+replayed by hand.
+
+Built with Python and FastAPI. No dashboard yet. API only for now.
+
+## How it works
+
+1. You register an endpoint: a URL, the event types it wants, and an
+   optional secret. If you do not pass a secret, one is generated and
+   returned once in the create response. Later reads never show it.
+2. You publish an event with a type and a JSON payload.
+3. The engine creates one delivery per matching active endpoint and tries
+   each one right away.
+4. A 2xx response marks the delivery delivered. Anything else (non 2xx,
+   timeout, connection error) schedules a retry.
+5. Retries use exponential backoff with jitter: 30s, 60s, 120s, 240s,
+   480s, capped at 1 hour, plus up to 20 percent jitter. After 6 failed
+   attempts the delivery moves to dead letter and stops retrying.
+6. Any delivery can be replayed. Replay creates a fresh delivery linked
+   to the original with `replay_of`, so the old log is never rewritten.
+
+Publishing accepts an `Idempotency-Key` header. Repeating the same key
+returns the first event and sends nothing new, so a retried publish from
+your own code cannot double deliver.
+
+## Signing
+
+Every request carries these headers:
+
+- `X-Webhook-Id`: the delivery id, unique per delivery and per replay
+- `X-Webhook-Event`: the event type, for example `order.created`
+- `X-Webhook-Attempt`: attempt number, starting at 1
+- `X-Webhook-Signature`: `t=<unix timestamp>,v1=<hex hmac>`
+
+The signature is HMAC SHA256 over `<timestamp>.<raw request body>` using
+the endpoint secret. Receivers should verify against the raw body bytes,
+check the timestamp is recent (5 minutes is the default tolerance in
+`app/signing.py`), and reject anything that does not match. The
+`verify_signature` helper in `app/signing.py` shows the exact check.
+
+The body is canonical JSON with sorted keys:
+
+```json
+{"created_at":"...","data":{"order_id":42},"id":"evt_...","type":"order.created"}
+```
+
+## API
+
+| Method | Path | What it does |
+| --- | --- | --- |
+| GET | `/health` | Liveness check, no auth |
+| POST | `/endpoints` | Register an endpoint, returns the secret once |
+| GET | `/endpoints` | List endpoints, no secrets |
+| GET | `/endpoints/{id}` | One endpoint |
+| PATCH | `/endpoints/{id}` | Enable, disable, or change event types |
+| DELETE | `/endpoints/{id}` | Remove an endpoint |
+| POST | `/events` | Publish an event, fan out and attempt delivery |
+| GET | `/events/{id}` | Event plus its deliveries |
+| GET | `/deliveries` | Delivery log, filter with `?status=` or `?event_id=` |
+| GET | `/deliveries/{id}` | One delivery with its full attempt log |
+| POST | `/deliveries/{id}/replay` | Replay as a fresh linked delivery |
+| GET | `/dead-letters` | Deliveries that ran out of retries |
+| POST | `/worker/run-due` | Attempt every retry that is due now |
+
+Set `WEBHOOK_API_KEY` in the environment to require an `X-API-Key`
+header on every route except `/health`. Leave it unset only for local
+development.
+
+## Delivery states
+
+- `pending`: created, first attempt not made yet
+- `delivered`: receiver returned 2xx
+- `retrying`: failed, next attempt scheduled in `next_attempt_at`
+- `dead_letter`: out of attempts, needs a fix and a replay
+
+Each attempt is logged with its number, time, status code or error,
+duration, and a short response excerpt, so you can see exactly what the
+receiver said on every try.
+
+## Design notes
+
+- `app/signing.py`: signing and verification, pure functions, no I/O.
+- `app/retry.py`: backoff schedule, pure functions. Attempt numbers are
+  1 based. Jitter takes an injectable random source so tests are exact.
+- `app/store.py`: endpoints, events, deliveries, idempotency keys.
+  In memory for this scaffold, behind a small class so SQLite or
+  Postgres can replace it without touching the API or the engine.
+  Data does not survive a restart yet. That is the first thing to fix
+  before real use.
+- `app/delivery.py`: the engine. Builds the canonical body, signs it,
+  sends it, logs the attempt, sets the next state. The sender is
+  injectable: production uses urllib from the standard library, tests
+  use a fake and never touch the network.
+- `app/main.py`: FastAPI routes and validation. `create_app()` takes a
+  store, sender, API key and max attempts, which is how tests wire in
+  fakes.
+
+Retries run when something calls `POST /worker/run-due` or
+`DeliveryEngine.run_due()`. In production that is a scheduler or a
+background worker on a short interval. Keeping it as an explicit call
+makes the schedule easy to test and easy to reason about.
+
+Known limits of this scaffold, on purpose:
+
+- In memory store, no persistence yet.
+- First attempt happens inside the publish request. Fine at small
+  scale, should move to a queue when volume grows.
+- No per endpoint rate limiting or circuit breaker yet.
+- No dashboard. API only until the design is approved.
+
+## Run it
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+.venv/bin/uvicorn app.main:app --reload
+```
+
+Then register an endpoint and publish an event:
+
+```bash
+curl -X POST localhost:8000/endpoints \
+  -H 'Content-Type: application/json' \
+  -d '{"url": "https://example.com/hooks", "event_types": ["order.created"]}'
+
+curl -X POST localhost:8000/events \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: order-42-created' \
+  -d '{"type": "order.created", "payload": {"order_id": 42}}'
+```
+
+## Tests
+
+```bash
+.venv/bin/pip install -r requirements-dev.txt
+.venv/bin/python -m pytest -q
+```
+
+24 tests cover signing (round trip, tampered body, wrong secret, stale
+timestamp, malformed header), the retry schedule (doubling, cap,
+jitter bounds, exhaustion), the API (registration, fan out to matching
+endpoints only, idempotency, retry then success, disabled endpoints,
+API key), and replay plus dead letter behaviour.
