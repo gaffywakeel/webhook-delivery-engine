@@ -6,16 +6,21 @@ Run locally:
 
 Set WEBHOOK_API_KEY to require an X-API-Key header on every route
 except /health. Leave it unset for local development only.
+
+Endpoint URLs go through an SSRF guard (app/ssrf.py): private,
+loopback and metadata addresses are refused. For local development
+against a receiver on your own machine, set
+WEBHOOK_ALLOW_PRIVATE_ENDPOINTS=1. Never set it on a public deploy.
 """
 
 import os
 import re
-from urllib.parse import urlparse
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from .delivery import DeliveryEngine, Sender
+from .ssrf import BlockedUrlError, check_endpoint_url
 from .store import Store
 
 EVENT_TYPE_RE = re.compile(r"^[a-z0-9]+(\.[a-z0-9_]+)*$")
@@ -37,10 +42,11 @@ class EventIn(BaseModel):
     payload: dict = Field(default_factory=dict)
 
 
-def _check_url(url: str) -> None:
-    parsed = urlparse(url)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        raise HTTPException(422, "url must be a valid http or https URL")
+def _check_url(url: str, allow_private: bool = False) -> None:
+    try:
+        check_endpoint_url(url, allow_private=allow_private)
+    except BlockedUrlError as exc:
+        raise HTTPException(422, str(exc)) from None
 
 
 def _check_event_type(event_type: str) -> None:
@@ -55,9 +61,14 @@ def create_app(
     sender: Sender | None = None,
     api_key: str | None = None,
     max_attempts: int | None = None,
+    allow_private_endpoints: bool | None = None,
 ) -> FastAPI:
     store = store or Store()
-    engine_kwargs = {}
+    if allow_private_endpoints is None:
+        allow_private_endpoints = os.environ.get(
+            "WEBHOOK_ALLOW_PRIVATE_ENDPOINTS", ""
+        ).lower() in ("1", "true", "yes")
+    engine_kwargs = {"allow_private_endpoints": allow_private_endpoints}
     if max_attempts is not None:
         engine_kwargs["max_attempts"] = max_attempts
     engine = DeliveryEngine(store, sender=sender, **engine_kwargs)
@@ -80,7 +91,7 @@ def create_app(
     # Endpoints -------------------------------------------------------
     @app.post("/endpoints", status_code=201, dependencies=protected)
     def create_endpoint(body: EndpointIn):
-        _check_url(body.url)
+        _check_url(body.url, allow_private=allow_private_endpoints)
         for event_type in body.event_types:
             _check_event_type(event_type)
         if body.secret is not None and len(body.secret) < 16:

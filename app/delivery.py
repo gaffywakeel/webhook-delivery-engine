@@ -13,9 +13,11 @@ import urllib.request
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Callable
+from urllib.parse import urlparse
 
 from . import retry as retry_policy
 from .signing import SIGNATURE_HEADER, sign_payload
+from .ssrf import BlockedUrlError, check_resolved_host
 from .store import Attempt, Delivery, Endpoint, Event, Store, utcnow
 
 TIMEOUT_SECONDS = 10
@@ -33,10 +35,38 @@ class SendResult:
 Sender = Callable[[str, bytes, dict], SendResult]
 
 
-def urllib_sender(url: str, body: bytes, headers: dict) -> SendResult:
-    request = urllib.request.Request(url, data=body, headers=headers, method="POST")
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Never follow redirects.
+
+    A public URL that redirects to a private address would walk
+    straight past the SSRF check, and a webhook receiver that answers
+    3xx has not accepted the delivery anyway. The 3xx is returned as
+    a failed attempt like any other non 2xx.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def urllib_sender(
+    url: str,
+    body: bytes,
+    headers: dict,
+    allow_private: bool = False,
+    resolver=None,
+) -> SendResult:
+    parsed = urlparse(url)
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
     try:
-        with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
+        check_resolved_host(
+            parsed.hostname or "", port, allow_private=allow_private, resolver=resolver
+        )
+    except BlockedUrlError as exc:
+        return SendResult(status_code=None, error=f"blocked endpoint url: {exc}")
+    request = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    opener = urllib.request.build_opener(_NoRedirectHandler)
+    try:
+        with opener.open(request, timeout=TIMEOUT_SECONDS) as response:
             text = response.read(MAX_RESPONSE_EXCERPT).decode("utf-8", "replace")
             return SendResult(status_code=response.status, body=text)
     except urllib.error.HTTPError as exc:
@@ -65,9 +95,15 @@ class DeliveryEngine:
         max_attempts: int = retry_policy.MAX_ATTEMPTS,
         clock: Callable[[], datetime] | None = None,
         rng: random.Random | None = None,
+        allow_private_endpoints: bool = False,
     ) -> None:
         self.store = store
-        self.sender = sender or urllib_sender
+        if sender is not None:
+            self.sender = sender
+        else:
+            self.sender = lambda url, body, headers: urllib_sender(
+                url, body, headers, allow_private=allow_private_endpoints
+            )
         self.max_attempts = max_attempts
         self.clock = clock or utcnow
         self.rng = rng
