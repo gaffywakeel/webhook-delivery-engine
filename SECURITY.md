@@ -18,12 +18,22 @@ Read this before deploying it anywhere public.
   private network.
 - Set `WEBHOOK_API_KEY` and the API requires an `X-API-Key` header
   on every route except `/health`.
+- Set `WEBHOOK_DB_PATH` and endpoints, events, deliveries, attempt
+  logs and idempotency keys persist to a SQLite file and survive
+  restarts. Queries are parameterized. Without it the store is in
+  memory only and everything is lost when the process stops.
 
 ## Known limits
 
-- The store is in memory. Endpoint secrets sit in plain form in
-  process memory, and everything is lost on restart. Move to a real
-  database with encrypted secrets before real use.
+- Endpoint secrets are not encrypted. They sit in plain form in
+  process memory, and in the SQLite file when `WEBHOOK_DB_PATH` is
+  set. Anyone who can read that file has every endpoint secret, so
+  protect it like a credential: tight file permissions, an encrypted
+  disk or volume, and backups handled the same way. Encrypted
+  secrets are still future work.
+- Persistence is one SQLite file loaded into memory at startup.
+  Run a single process per database file. Two processes sharing one
+  file would not see each other's changes and could overwrite them.
 - There is no per endpoint rate limiting or circuit breaker yet.
 - The SSRF guard resolves and then connects in two steps, so a
   hostile DNS server could still try DNS rebinding. The check right
@@ -40,7 +50,10 @@ Read this before deploying it anywhere public.
 2. Leave `WEBHOOK_ALLOW_PRIVATE_ENDPOINTS` unset.
 3. Serve over HTTPS, ideally behind your usual reverse proxy.
 4. Add egress rules so the service cannot reach private networks.
-5. Plan persistence and secret encryption before real traffic.
+5. Set `WEBHOOK_DB_PATH` to a file on a persistent volume, run one
+   process per database file, and protect the file: it holds every
+   endpoint secret in plain form.
+6. Plan secret encryption before real traffic.
 
 ## Reporting
 

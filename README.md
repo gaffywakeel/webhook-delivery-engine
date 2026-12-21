@@ -70,6 +70,32 @@ Set `WEBHOOK_API_KEY` in the environment to require an `X-API-Key`
 header on every route except `/health`. Leave it unset only for local
 development.
 
+## Persistence
+
+By default the store is in memory and everything is lost when the
+process stops. Set `WEBHOOK_DB_PATH` to a SQLite file path and
+endpoints, events, deliveries with their full attempt logs, retry
+schedules, dead letters, replays and idempotency keys all survive a
+restart:
+
+```bash
+WEBHOOK_DB_PATH=/var/lib/webhook-engine/webhooks.db \
+  .venv/bin/uvicorn app.main:app
+```
+
+The file and its tables are created on first start, and the parent
+folder too if it does not exist. Every change is written to SQLite
+before the request that made it returns, so a retry that was
+scheduled before a restart is still due after it, and a repeated
+`Idempotency-Key` still returns the first event.
+
+Two things to know. Run one process per database file: rows are
+loaded into memory at startup, so two processes sharing one file
+would not see each other's changes. And endpoint secrets are stored
+in the database file in plain form, not encrypted, so protect the
+file like a credential (tight file permissions, encrypted disk or
+volume, careful backups). See `SECURITY.md`.
+
 ## Safety
 
 A webhook engine sends requests to URLs other people choose, so
@@ -88,8 +114,9 @@ For local development against a receiver on your own machine, set
 deploy. The guard resolves and then connects in two steps, so if
 untrusted users can register endpoints, also block private ranges
 with egress rules on the host. Endpoint secrets are held in plain
-form in process memory in this scaffold. See `SECURITY.md` for the
-full list and a deploy checklist.
+form in process memory, and in the database file when persistence
+is on. They are not encrypted. See `SECURITY.md` for the full list
+and a deploy checklist.
 
 ## Delivery states
 
@@ -108,10 +135,10 @@ receiver said on every try.
 - `app/retry.py`: backoff schedule, pure functions. Attempt numbers are
   1 based. Jitter takes an injectable random source so tests are exact.
 - `app/store.py`: endpoints, events, deliveries, idempotency keys.
-  In memory for this scaffold, behind a small class so SQLite or
-  Postgres can replace it without touching the API or the engine.
-  Data does not survive a restart yet. That is the first thing to fix
-  before real use.
+  In memory by default, or persisted to SQLite when `WEBHOOK_DB_PATH`
+  is set, behind the same small class either way so the API and the
+  engine do not change. Uses only `sqlite3` from the standard
+  library, parameterized queries, one lock around every write.
 - `app/ssrf.py`: the endpoint URL guard. Registration checks are
   offline, the sender checks resolved addresses before connecting.
 - `app/delivery.py`: the engine. Builds the canonical body, signs it,
@@ -129,7 +156,9 @@ makes the schedule easy to test and easy to reason about.
 
 Known limits of this scaffold, on purpose:
 
-- In memory store, no persistence yet.
+- Persistence is one SQLite file and one process. No multi process
+  or multi host sharing yet, and endpoint secrets in the file are
+  not encrypted.
 - First attempt happens inside the publish request. Fine at small
   scale, should move to a queue when volume grows.
 - No per endpoint rate limiting or circuit breaker yet.
@@ -163,11 +192,14 @@ curl -X POST localhost:8000/events \
 .venv/bin/python -m pytest -q
 ```
 
-49 tests cover signing (round trip, tampered body, wrong secret, stale
+52 tests cover signing (round trip, tampered body, wrong secret, stale
 timestamp, malformed header), the retry schedule (doubling, cap,
 jitter bounds, exhaustion), the API (registration, fan out to matching
 endpoints only, idempotency, retry then success, disabled endpoints,
-API key), replay plus dead letter behaviour, and the SSRF guard
+API key), replay plus dead letter behaviour, SQLite persistence
+across restarts (endpoints, events, attempt logs, retry schedules,
+dead letters, replays and idempotency keys, plus the in memory
+default), and the SSRF guard
 (private and metadata addresses, numeric IP spellings, credentials in
 URLs, resolved private answers, no redirect following, and the local
 development opt in).
