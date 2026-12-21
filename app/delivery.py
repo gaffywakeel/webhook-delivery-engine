@@ -135,7 +135,7 @@ class DeliveryEngine:
             delivery.status = "dead_letter"
             delivery.next_attempt_at = None
             delivery.updated_at = self.clock()
-            return delivery
+            return self.store.save_delivery(delivery)
 
         body = build_body(event, delivery)
         attempt_number = len(delivery.attempts) + 1
@@ -180,7 +180,7 @@ class DeliveryEngine:
             delivery.next_attempt_at = retry_policy.next_attempt_at(
                 len(delivery.attempts), now=self.clock(), rng=self.rng
             )
-        return delivery
+        return self.store.save_delivery(delivery)
 
     def run_due(self, now: datetime | None = None) -> list[Delivery]:
         """Attempt every retry that is due. Called by a worker or cron."""

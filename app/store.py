@@ -1,16 +1,31 @@
-"""In memory store for endpoints, events and deliveries.
+"""Store for endpoints, events and deliveries.
 
-This is the v1 scaffold store. It sits behind a small class so it can
-be swapped for SQLite or Postgres later without touching the API or
-the delivery engine. Nothing here survives a restart yet, and the
-README says so plainly.
+In memory by default. Set the WEBHOOK_DB_PATH environment variable (or
+pass db_path) to persist everything to a SQLite file instead, so
+endpoints, events, deliveries, attempt logs and idempotency keys
+survive a restart. The public interface is the same either way, so the
+API and the delivery engine do not care which mode is on.
+
+When persistence is on, rows are loaded into memory at startup and
+every change is written through to SQLite before the call returns.
+That keeps reads fast and the code simple, at one cost: run a single
+process per database file. Two processes sharing one file would each
+hold their own copy in memory and could overwrite each other.
+
+Endpoint secrets are stored in the database file in plain form, the
+same as they are held in memory. Protect the file like a credential.
+See SECURITY.md.
 """
 
+import json
+import os
 import secrets
+import sqlite3
 import threading
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
 
 
 def utcnow() -> datetime:
@@ -117,13 +132,243 @@ class Delivery:
         }
 
 
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS endpoints (
+    id TEXT PRIMARY KEY,
+    url TEXT NOT NULL,
+    secret TEXT NOT NULL,
+    event_types TEXT NOT NULL,
+    active INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS events (
+    id TEXT PRIMARY KEY,
+    type TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    idempotency_key TEXT UNIQUE,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS deliveries (
+    id TEXT PRIMARY KEY,
+    event_id TEXT NOT NULL,
+    endpoint_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    next_attempt_at TEXT,
+    replay_of TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS deliveries_event_id ON deliveries (event_id);
+CREATE INDEX IF NOT EXISTS deliveries_status ON deliveries (status);
+CREATE TABLE IF NOT EXISTS attempts (
+    delivery_id TEXT NOT NULL,
+    number INTEGER NOT NULL,
+    attempted_at TEXT NOT NULL,
+    status_code INTEGER,
+    error TEXT,
+    duration_ms INTEGER NOT NULL,
+    response_excerpt TEXT,
+    PRIMARY KEY (delivery_id, number)
+);
+"""
+
+
+def _parse_dt(value: str | None) -> datetime | None:
+    return datetime.fromisoformat(value) if value else None
+
+
 class Store:
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
+    """Endpoints, events, deliveries and idempotency keys.
+
+    db_path=None reads WEBHOOK_DB_PATH from the environment. Unset or
+    empty means in memory only. Pass db_path="" to force in memory
+    even when the variable is set.
+    """
+
+    def __init__(self, db_path: str | Path | None = None) -> None:
+        if db_path is None:
+            db_path = os.environ.get("WEBHOOK_DB_PATH", "")
+        self.db_path: str | None = str(db_path).strip() or None
+        self._lock = threading.RLock()
         self.endpoints: dict[str, Endpoint] = {}
         self.events: dict[str, Event] = {}
         self.deliveries: dict[str, Delivery] = {}
         self._idempotency: dict[str, str] = {}  # key -> event id
+        self._conn: sqlite3.Connection | None = None
+        if self.db_path is not None:
+            parent = Path(self.db_path).expanduser().parent
+            if str(parent) not in ("", "."):
+                parent.mkdir(parents=True, exist_ok=True)
+            # One connection shared across FastAPI's thread pool. Every
+            # use goes through self._lock, so check_same_thread=False
+            # is safe here.
+            self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
+            self._conn.execute("PRAGMA busy_timeout = 5000")
+            self._conn.executescript(_SCHEMA)
+            self._conn.commit()
+            self._load()
+
+    def close(self) -> None:
+        with self._lock:
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None
+
+    # SQLite write-through -------------------------------------------
+    # Each helper runs inside the caller's lock and commits before
+    # returning, so a change the API reported as done is on disk.
+    def _load(self) -> None:
+        conn = self._conn
+        assert conn is not None
+        for row in conn.execute(
+            "SELECT id, url, secret, event_types, active, created_at"
+            " FROM endpoints ORDER BY created_at, id"
+        ):
+            endpoint = Endpoint(
+                id=row[0],
+                url=row[1],
+                secret=row[2],
+                event_types=json.loads(row[3]),
+                active=bool(row[4]),
+                created_at=_parse_dt(row[5]),
+            )
+            self.endpoints[endpoint.id] = endpoint
+        for row in conn.execute(
+            "SELECT id, type, payload, idempotency_key, created_at"
+            " FROM events ORDER BY created_at, id"
+        ):
+            event = Event(
+                id=row[0],
+                type=row[1],
+                payload=json.loads(row[2]),
+                idempotency_key=row[3],
+                created_at=_parse_dt(row[4]),
+            )
+            self.events[event.id] = event
+            if event.idempotency_key:
+                self._idempotency[event.idempotency_key] = event.id
+        attempts: dict[str, list[Attempt]] = {}
+        for row in conn.execute(
+            "SELECT delivery_id, number, attempted_at, status_code, error,"
+            " duration_ms, response_excerpt FROM attempts"
+            " ORDER BY delivery_id, number"
+        ):
+            attempts.setdefault(row[0], []).append(
+                Attempt(
+                    number=row[1],
+                    attempted_at=_parse_dt(row[2]),
+                    status_code=row[3],
+                    error=row[4],
+                    duration_ms=row[5],
+                    response_excerpt=row[6],
+                )
+            )
+        for row in conn.execute(
+            "SELECT id, event_id, endpoint_id, status, next_attempt_at,"
+            " replay_of, created_at, updated_at"
+            " FROM deliveries ORDER BY created_at, id"
+        ):
+            delivery = Delivery(
+                id=row[0],
+                event_id=row[1],
+                endpoint_id=row[2],
+                status=row[3],
+                attempts=attempts.get(row[0], []),
+                next_attempt_at=_parse_dt(row[4]),
+                replay_of=row[5],
+                created_at=_parse_dt(row[6]),
+                updated_at=_parse_dt(row[7]),
+            )
+            self.deliveries[delivery.id] = delivery
+
+    def _persist_endpoint(self, endpoint: Endpoint) -> None:
+        if self._conn is None:
+            return
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO endpoints"
+                " (id, url, secret, event_types, active, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?)"
+                " ON CONFLICT(id) DO UPDATE SET url=excluded.url,"
+                " secret=excluded.secret, event_types=excluded.event_types,"
+                " active=excluded.active, created_at=excluded.created_at",
+                (
+                    endpoint.id,
+                    endpoint.url,
+                    endpoint.secret,
+                    json.dumps(endpoint.event_types),
+                    int(endpoint.active),
+                    endpoint.created_at.isoformat(),
+                ),
+            )
+
+    def _persist_event(self, event: Event) -> None:
+        if self._conn is None:
+            return
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO events"
+                " (id, type, payload, idempotency_key, created_at)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (
+                    event.id,
+                    event.type,
+                    json.dumps(event.payload),
+                    event.idempotency_key,
+                    event.created_at.isoformat(),
+                ),
+            )
+
+    def _persist_delivery(self, delivery: Delivery) -> None:
+        if self._conn is None:
+            return
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO deliveries"
+                " (id, event_id, endpoint_id, status, next_attempt_at,"
+                " replay_of, created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+                " ON CONFLICT(id) DO UPDATE SET event_id=excluded.event_id,"
+                " endpoint_id=excluded.endpoint_id, status=excluded.status,"
+                " next_attempt_at=excluded.next_attempt_at,"
+                " replay_of=excluded.replay_of,"
+                " created_at=excluded.created_at,"
+                " updated_at=excluded.updated_at",
+                (
+                    delivery.id,
+                    delivery.event_id,
+                    delivery.endpoint_id,
+                    delivery.status,
+                    delivery.next_attempt_at.isoformat()
+                    if delivery.next_attempt_at
+                    else None,
+                    delivery.replay_of,
+                    delivery.created_at.isoformat(),
+                    delivery.updated_at.isoformat(),
+                ),
+            )
+            for attempt in delivery.attempts:
+                self._conn.execute(
+                    "INSERT INTO attempts"
+                    " (delivery_id, number, attempted_at, status_code,"
+                    " error, duration_ms, response_excerpt)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?)"
+                    " ON CONFLICT(delivery_id, number) DO UPDATE SET"
+                    " attempted_at=excluded.attempted_at,"
+                    " status_code=excluded.status_code,"
+                    " error=excluded.error,"
+                    " duration_ms=excluded.duration_ms,"
+                    " response_excerpt=excluded.response_excerpt",
+                    (
+                        delivery.id,
+                        attempt.number,
+                        attempt.attempted_at.isoformat(),
+                        attempt.status_code,
+                        attempt.error,
+                        attempt.duration_ms,
+                        attempt.response_excerpt,
+                    ),
+                )
 
     # Endpoints -------------------------------------------------------
     def create_endpoint(
@@ -136,18 +381,36 @@ class Store:
             event_types=list(event_types),
         )
         with self._lock:
+            self._persist_endpoint(endpoint)
+            self.endpoints[endpoint.id] = endpoint
+        return endpoint
+
+    def save_endpoint(self, endpoint: Endpoint) -> Endpoint:
+        """Persist an endpoint changed in place, for example by PATCH."""
+        with self._lock:
+            self._persist_endpoint(endpoint)
             self.endpoints[endpoint.id] = endpoint
         return endpoint
 
     def get_endpoint(self, endpoint_id: str) -> Endpoint | None:
-        return self.endpoints.get(endpoint_id)
+        with self._lock:
+            return self.endpoints.get(endpoint_id)
 
     def list_endpoints(self) -> list[Endpoint]:
-        return sorted(self.endpoints.values(), key=lambda e: e.created_at)
+        with self._lock:
+            return sorted(self.endpoints.values(), key=lambda e: e.created_at)
 
     def delete_endpoint(self, endpoint_id: str) -> bool:
         with self._lock:
-            return self.endpoints.pop(endpoint_id, None) is not None
+            if endpoint_id not in self.endpoints:
+                return False
+            if self._conn is not None:
+                with self._conn:
+                    self._conn.execute(
+                        "DELETE FROM endpoints WHERE id = ?", (endpoint_id,)
+                    )
+            del self.endpoints[endpoint_id]
+            return True
 
     # Events ----------------------------------------------------------
     def create_event(
@@ -164,13 +427,15 @@ class Store:
                 payload=payload,
                 idempotency_key=idempotency_key,
             )
+            self._persist_event(event)
             self.events[event.id] = event
             if idempotency_key:
                 self._idempotency[idempotency_key] = event.id
             return event, True
 
     def get_event(self, event_id: str) -> Event | None:
-        return self.events.get(event_id)
+        with self._lock:
+            return self.events.get(event_id)
 
     # Deliveries ------------------------------------------------------
     def create_delivery(
@@ -183,16 +448,27 @@ class Store:
             replay_of=replay_of,
         )
         with self._lock:
+            self._persist_delivery(delivery)
+            self.deliveries[delivery.id] = delivery
+        return delivery
+
+    def save_delivery(self, delivery: Delivery) -> Delivery:
+        """Persist a delivery changed in place by an attempt: status,
+        attempt log, next_attempt_at and replay_of included."""
+        with self._lock:
+            self._persist_delivery(delivery)
             self.deliveries[delivery.id] = delivery
         return delivery
 
     def get_delivery(self, delivery_id: str) -> Delivery | None:
-        return self.deliveries.get(delivery_id)
+        with self._lock:
+            return self.deliveries.get(delivery_id)
 
     def list_deliveries(
         self, status: str | None = None, event_id: str | None = None
     ) -> list[Delivery]:
-        rows = sorted(self.deliveries.values(), key=lambda d: d.created_at)
+        with self._lock:
+            rows = sorted(self.deliveries.values(), key=lambda d: d.created_at)
         if status:
             rows = [d for d in rows if d.status == status]
         if event_id:

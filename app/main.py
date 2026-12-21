@@ -7,6 +7,10 @@ Run locally:
 Set WEBHOOK_API_KEY to require an X-API-Key header on every route
 except /health. Leave it unset for local development only.
 
+Set WEBHOOK_DB_PATH to a SQLite file path to persist endpoints,
+events, deliveries and idempotency keys across restarts. Unset means
+in memory only, and everything is lost when the process stops.
+
 Endpoint URLs go through an SSRF guard (app/ssrf.py): private,
 loopback and metadata addresses are refused. For local development
 against a receiver on your own machine, set
@@ -123,6 +127,7 @@ def create_app(
             endpoint.event_types = body.event_types
         if body.active is not None:
             endpoint.active = body.active
+        store.save_endpoint(endpoint)
         return endpoint.public()
 
     @app.delete("/endpoints/{endpoint_id}", status_code=204, dependencies=protected)
