@@ -70,6 +70,27 @@ Set `WEBHOOK_API_KEY` in the environment to require an `X-API-Key`
 header on every route except `/health`. Leave it unset only for local
 development.
 
+## Safety
+
+A webhook engine sends requests to URLs other people choose, so
+endpoint URLs pass an SSRF guard in `app/ssrf.py`:
+
+- Registration refuses private, loopback, link local and cloud
+  metadata addresses, localhost style hostnames, numeric spellings
+  of private IPs, and URLs with embedded credentials.
+- The sender resolves the hostname again right before connecting and
+  refuses if any answer is not a public address.
+- Redirects are never followed. A 3xx counts as a failed attempt, so
+  a public URL cannot bounce a delivery into a private network.
+
+For local development against a receiver on your own machine, set
+`WEBHOOK_ALLOW_PRIVATE_ENDPOINTS=1`. Never set it on a public
+deploy. The guard resolves and then connects in two steps, so if
+untrusted users can register endpoints, also block private ranges
+with egress rules on the host. Endpoint secrets are held in plain
+form in process memory in this scaffold. See `SECURITY.md` for the
+full list and a deploy checklist.
+
 ## Delivery states
 
 - `pending`: created, first attempt not made yet
@@ -91,6 +112,8 @@ receiver said on every try.
   Postgres can replace it without touching the API or the engine.
   Data does not survive a restart yet. That is the first thing to fix
   before real use.
+- `app/ssrf.py`: the endpoint URL guard. Registration checks are
+  offline, the sender checks resolved addresses before connecting.
 - `app/delivery.py`: the engine. Builds the canonical body, signs it,
   sends it, logs the attempt, sets the next state. The sender is
   injectable: production uses urllib from the standard library, tests
@@ -140,8 +163,15 @@ curl -X POST localhost:8000/events \
 .venv/bin/python -m pytest -q
 ```
 
-24 tests cover signing (round trip, tampered body, wrong secret, stale
+49 tests cover signing (round trip, tampered body, wrong secret, stale
 timestamp, malformed header), the retry schedule (doubling, cap,
 jitter bounds, exhaustion), the API (registration, fan out to matching
 endpoints only, idempotency, retry then success, disabled endpoints,
-API key), and replay plus dead letter behaviour.
+API key), replay plus dead letter behaviour, and the SSRF guard
+(private and metadata addresses, numeric IP spellings, credentials in
+URLs, resolved private answers, no redirect following, and the local
+development opt in).
+
+## License
+
+MIT. See `LICENSE`.
