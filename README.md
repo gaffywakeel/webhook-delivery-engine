@@ -60,11 +60,22 @@ The body is canonical JSON with sorted keys:
 | DELETE | `/endpoints/{id}` | Remove an endpoint |
 | POST | `/events` | Publish an event, fan out and attempt delivery |
 | GET | `/events/{id}` | Event plus its deliveries |
-| GET | `/deliveries` | Delivery log, filter with `?status=` or `?event_id=` |
+| GET | `/deliveries` | Delivery log, filter with `?status=` or `?event_id=`, paged with `?limit=` and `?offset=` |
 | GET | `/deliveries/{id}` | One delivery with its full attempt log |
 | POST | `/deliveries/{id}/replay` | Replay as a fresh linked delivery |
-| GET | `/dead-letters` | Deliveries that ran out of retries |
+| GET | `/dead-letters` | Deliveries that ran out of retries, paged with `?limit=` and `?offset=` |
 | POST | `/worker/run-due` | Attempt every retry that is due now |
+
+The delivery log and dead letters are paged so one response never
+grows without bound. Both accept `limit` (default 50, min 1, max
+200) and `offset` (default 0, min 0); out of range values get a
+422. Rows stay oldest first, and the `status` and `event_id`
+filters apply before paging. The body stays a bare list of
+deliveries, exactly as before pagination, so existing clients keep
+working unchanged. The page facts come back in headers instead:
+`X-Total-Count` (rows matching the filters), `X-Limit` and
+`X-Offset`. There is a next page when `offset + limit` is below
+`X-Total-Count`.
 
 Set `WEBHOOK_API_KEY` in the environment to require an `X-API-Key`
 header on every route except `/health`. Leave it unset only for local
@@ -192,11 +203,14 @@ curl -X POST localhost:8000/events \
 .venv/bin/python -m pytest -q
 ```
 
-52 tests cover signing (round trip, tampered body, wrong secret, stale
+69 tests cover signing (round trip, tampered body, wrong secret, stale
 timestamp, malformed header), the retry schedule (doubling, cap,
 jitter bounds, exhaustion), the API (registration, fan out to matching
 endpoints only, idempotency, retry then success, disabled endpoints,
-API key), replay plus dead letter behaviour, SQLite persistence
+API key), delivery log pagination (default page, paging with no
+overlap or gap, filters combined with paging, invalid limit and
+offset, dead letter paging), replay plus dead letter behaviour,
+SQLite persistence
 across restarts (endpoints, events, attempt logs, retry schedules,
 dead letters, replays and idempotency keys, plus the in memory
 default), and the SSRF guard
