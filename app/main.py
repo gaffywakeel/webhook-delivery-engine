@@ -20,7 +20,7 @@ WEBHOOK_ALLOW_PRIVATE_ENDPOINTS=1. Never set it on a public deploy.
 import os
 import re
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 
 from .delivery import DeliveryEngine, Sender
@@ -87,6 +87,13 @@ def create_app(
             raise HTTPException(401, "missing or wrong X-API-Key")
 
     protected = [Depends(require_key)]
+
+    def page_headers(response: Response, total: int, limit: int, offset: int) -> None:
+        # The body stays a bare list, as it always was, so existing
+        # clients keep working. The page facts ride in headers.
+        response.headers["X-Total-Count"] = str(total)
+        response.headers["X-Limit"] = str(limit)
+        response.headers["X-Offset"] = str(offset)
 
     @app.get("/health")
     def health():
@@ -165,8 +172,18 @@ def create_app(
 
     # Deliveries ------------------------------------------------------
     @app.get("/deliveries", dependencies=protected)
-    def list_deliveries(status: str | None = None, event_id: str | None = None):
-        return [d.public() for d in store.list_deliveries(status=status, event_id=event_id)]
+    def list_deliveries(
+        response: Response,
+        status: str | None = None,
+        event_id: str | None = None,
+        limit: int = Query(default=50, ge=1, le=200),
+        offset: int = Query(default=0, ge=0),
+    ):
+        rows, total = store.list_deliveries_page(
+            status=status, event_id=event_id, limit=limit, offset=offset
+        )
+        page_headers(response, total, limit, offset)
+        return [d.public() for d in rows]
 
     @app.get("/deliveries/{delivery_id}", dependencies=protected)
     def get_delivery(delivery_id: str):
@@ -183,8 +200,16 @@ def create_app(
         return fresh.public()
 
     @app.get("/dead-letters", dependencies=protected)
-    def list_dead_letters():
-        return [d.public() for d in store.list_deliveries(status="dead_letter")]
+    def list_dead_letters(
+        response: Response,
+        limit: int = Query(default=50, ge=1, le=200),
+        offset: int = Query(default=0, ge=0),
+    ):
+        rows, total = store.list_deliveries_page(
+            status="dead_letter", limit=limit, offset=offset
+        )
+        page_headers(response, total, limit, offset)
+        return [d.public() for d in rows]
 
     # Worker ----------------------------------------------------------
     @app.post("/worker/run-due", dependencies=protected)
