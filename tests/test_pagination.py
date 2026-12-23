@@ -25,9 +25,9 @@ def register(client, url="https://example.com/hooks"):
     return response.json()
 
 
-def publish(client):
+def publish(client, event_type="order.created"):
     data = client.post(
-        "/events", json={"type": "order.created", "payload": {"order_id": 1}}
+        "/events", json={"type": event_type, "payload": {"order_id": 1}}
     ).json()
     return data
 
@@ -117,6 +117,78 @@ def test_deliveries_event_id_filter_with_pagination():
     assert ids(second) == expected[2:]
 
 
+def test_events_list_is_empty_before_any_publish():
+    client = make_client([])
+
+    response = client.get("/events")
+    assert ids(response) == []
+    assert response.headers["x-total-count"] == "0"
+    assert response.headers["x-limit"] == "50"
+    assert response.headers["x-offset"] == "0"
+
+
+def test_events_limit_offset_pages_have_no_overlap_or_gap():
+    client = make_client([200] * 7)
+    register(client)
+    expected = [publish(client)["event"]["id"] for _ in range(7)]
+
+    responses = [
+        client.get("/events", params={"limit": 3, "offset": offset})
+        for offset in (0, 3, 6)
+    ]
+    pages = [ids(response) for response in responses]
+    assert [len(page) for page in pages] == [3, 3, 1]
+    assert [event_id for page in pages for event_id in page] == expected
+    assert responses[0].headers["x-total-count"] == "7"
+    assert responses[0].headers["x-limit"] == "3"
+    assert responses[0].headers["x-offset"] == "0"
+
+    # Same shape as the event in publish and get one responses,
+    # with no secret or idempotency key.
+    assert set(responses[0].json()[0]) == {"id", "type", "payload", "created_at"}
+
+    # Past the end is an empty page, not an error.
+    response = client.get("/events", params={"limit": 3, "offset": 7})
+    assert ids(response) == []
+    assert response.headers["x-total-count"] == "7"
+
+
+def test_events_type_filter_with_pagination():
+    client = make_client([200] * 6)
+    register(client)
+    published = [
+        publish(client, event_type)["event"]["id"]
+        for event_type in ["order.created", "user.deleted"] * 3
+    ]
+    created = published[::2]
+
+    first = client.get(
+        "/events", params={"type": "order.created", "limit": 2, "offset": 0}
+    )
+    assert ids(first) == created[:2]
+    assert first.headers["x-total-count"] == "3"
+    assert all(event["type"] == "order.created" for event in first.json())
+
+    second = client.get(
+        "/events", params={"type": "order.created", "limit": 2, "offset": 2}
+    )
+    assert ids(second) == created[2:]
+
+    # The filter is exact, not a prefix match.
+    response = client.get("/events", params={"type": "order"})
+    assert ids(response) == []
+    assert response.headers["x-total-count"] == "0"
+
+
+def test_events_list_requires_api_key_when_configured():
+    client = make_client([], api_key="test-key")
+
+    assert client.get("/events").status_code == 401
+    assert client.get("/events", headers={"X-API-Key": "wrong"}).status_code == 401
+    response = client.get("/events", headers={"X-API-Key": "test-key"})
+    assert ids(response) == []
+
+
 @pytest.mark.parametrize(
     "params",
     [
@@ -128,7 +200,7 @@ def test_deliveries_event_id_filter_with_pagination():
         {"offset": "xyz"},
     ],
 )
-@pytest.mark.parametrize("path", ["/deliveries", "/dead-letters"])
+@pytest.mark.parametrize("path", ["/events", "/deliveries", "/dead-letters"])
 def test_invalid_pagination_params_are_rejected(path, params):
     client = make_client([200])
     assert client.get(path, params=params).status_code == 422

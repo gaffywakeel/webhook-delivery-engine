@@ -437,6 +437,23 @@ class Store:
         with self._lock:
             return self.events.get(event_id)
 
+    def list_events_page(
+        self,
+        event_type: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[list[Event], int]:
+        """One page of events plus the filtered total, oldest first.
+
+        The type filter applies before paging, and the page and the
+        total are read under one lock so they agree with each other.
+        """
+        with self._lock:
+            rows = sorted(self.events.values(), key=lambda e: e.created_at)
+            if event_type is not None:
+                rows = [e for e in rows if e.type == event_type]
+            return rows[offset : offset + limit], len(rows)
+
     # Deliveries ------------------------------------------------------
     def create_delivery(
         self, event_id: str, endpoint_id: str, replay_of: str | None = None

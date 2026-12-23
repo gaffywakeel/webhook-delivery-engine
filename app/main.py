@@ -160,6 +160,19 @@ def create_app(
             "deliveries": [d.public() for d in deliveries],
         }
 
+    @app.get("/events", dependencies=protected)
+    def list_events(
+        response: Response,
+        event_type: str | None = Query(default=None, alias="type"),
+        limit: int = Query(default=50, ge=1, le=200),
+        offset: int = Query(default=0, ge=0),
+    ):
+        rows, total = store.list_events_page(
+            event_type=event_type, limit=limit, offset=offset
+        )
+        page_headers(response, total, limit, offset)
+        return [e.public() for e in rows]
+
     @app.get("/events/{event_id}", dependencies=protected)
     def get_event(event_id: str):
         event = store.get_event(event_id)
