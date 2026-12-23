@@ -59,6 +59,7 @@ The body is canonical JSON with sorted keys:
 | PATCH | `/endpoints/{id}` | Enable, disable, or change event types |
 | DELETE | `/endpoints/{id}` | Remove an endpoint |
 | POST | `/events` | Publish an event, fan out and attempt delivery |
+| GET | `/events` | Event list, filter with `?type=`, paged with `?limit=` and `?offset=` |
 | GET | `/events/{id}` | Event plus its deliveries |
 | GET | `/deliveries` | Delivery log, filter with `?status=` or `?event_id=`, paged with `?limit=` and `?offset=` |
 | GET | `/deliveries/{id}` | One delivery with its full attempt log |
@@ -66,13 +67,15 @@ The body is canonical JSON with sorted keys:
 | GET | `/dead-letters` | Deliveries that ran out of retries, paged with `?limit=` and `?offset=` |
 | POST | `/worker/run-due` | Attempt every retry that is due now |
 
-The delivery log and dead letters are paged so one response never
-grows without bound. Both accept `limit` (default 50, min 1, max
-200) and `offset` (default 0, min 0); out of range values get a
-422. Rows stay oldest first, and the `status` and `event_id`
-filters apply before paging. The body stays a bare list of
-deliveries, exactly as before pagination, so existing clients keep
-working unchanged. The page facts come back in headers instead:
+The event list, delivery log and dead letters are paged so one
+response never grows without bound. All accept `limit` (default
+50, min 1, max 200) and `offset` (default 0, min 0); out of range
+values get a 422. Rows stay oldest first, and the filters (`type`
+for events, `status` and `event_id` for deliveries) apply before
+paging. The `type` filter is an exact match. The body is a bare
+list, for deliveries exactly as before pagination, so existing
+clients keep working unchanged. The page facts come back in
+headers instead:
 `X-Total-Count` (rows matching the filters), `X-Limit` and
 `X-Offset`. There is a next page when `offset + limit` is below
 `X-Total-Count`.
@@ -203,12 +206,14 @@ curl -X POST localhost:8000/events \
 .venv/bin/python -m pytest -q
 ```
 
-69 tests cover signing (round trip, tampered body, wrong secret, stale
+79 tests cover signing (round trip, tampered body, wrong secret, stale
 timestamp, malformed header), the retry schedule (doubling, cap,
 jitter bounds, exhaustion), the API (registration, fan out to matching
 endpoints only, idempotency, retry then success, disabled endpoints,
-API key), delivery log pagination (default page, paging with no
-overlap or gap, filters combined with paging, invalid limit and
+API key), event list pagination (empty list, paging with no overlap
+or gap, exact type filter combined with paging, invalid limit and
+offset, API key), delivery log pagination (default page, paging with
+no overlap or gap, filters combined with paging, invalid limit and
 offset, dead letter paging), replay plus dead letter behaviour,
 SQLite persistence
 across restarts (endpoints, events, attempt logs, retry schedules,
