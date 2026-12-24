@@ -54,7 +54,7 @@ The body is canonical JSON with sorted keys:
 | --- | --- | --- |
 | GET | `/health` | Liveness check, no auth |
 | POST | `/endpoints` | Register an endpoint, returns the secret once |
-| GET | `/endpoints` | List endpoints, no secrets |
+| GET | `/endpoints` | List endpoints, no secrets, filter with `?active=true` or `?active=false`, paged with `?limit=` and `?offset=` |
 | GET | `/endpoints/{id}` | One endpoint |
 | PATCH | `/endpoints/{id}` | Enable, disable, or change event types |
 | DELETE | `/endpoints/{id}` | Remove an endpoint |
@@ -67,14 +67,16 @@ The body is canonical JSON with sorted keys:
 | GET | `/dead-letters` | Deliveries that ran out of retries, paged with `?limit=` and `?offset=` |
 | POST | `/worker/run-due` | Attempt every retry that is due now |
 
-The event list, delivery log and dead letters are paged so one
-response never grows without bound. All accept `limit` (default
-50, min 1, max 200) and `offset` (default 0, min 0); out of range
-values get a 422. Rows stay oldest first, and the filters (`type`
-for events, `status` and `event_id` for deliveries) apply before
-paging. The `type` filter is an exact match. The body is a bare
-list, for deliveries exactly as before pagination, so existing
-clients keep working unchanged. The page facts come back in
+The endpoint list, event list, delivery log and dead letters are
+paged so one response never grows without bound. All accept
+`limit` (default 50, min 1, max 200) and `offset` (default 0,
+min 0); out of range values get a 422. Rows stay oldest first,
+and the filters (`active` for endpoints, `type` for events,
+`status` and `event_id` for deliveries) apply before paging. The
+`type` filter is an exact match, and `active` takes `true` or
+`false`. The body is a bare list, exactly as before pagination,
+so existing clients keep working unchanged, and endpoint secrets
+are never in it. The page facts come back in
 headers instead:
 `X-Total-Count` (rows matching the filters), `X-Limit` and
 `X-Offset`. There is a next page when `offset + limit` is below
@@ -206,11 +208,14 @@ curl -X POST localhost:8000/events \
 .venv/bin/python -m pytest -q
 ```
 
-79 tests cover signing (round trip, tampered body, wrong secret, stale
+90 tests cover signing (round trip, tampered body, wrong secret, stale
 timestamp, malformed header), the retry schedule (doubling, cap,
 jitter bounds, exhaustion), the API (registration, fan out to matching
 endpoints only, idempotency, retry then success, disabled endpoints,
-API key), event list pagination (empty list, paging with no overlap
+API key), endpoint list pagination (empty list, default page, paging
+with no overlap or gap and no secrets, active filter combined with
+paging, invalid limit, offset and active values), event list
+pagination (empty list, paging with no overlap
 or gap, exact type filter combined with paging, invalid limit and
 offset, API key), delivery log pagination (default page, paging with
 no overlap or gap, filters combined with paging, invalid limit and
