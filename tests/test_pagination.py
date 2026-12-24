@@ -46,6 +46,98 @@ def ids(response):
     return [d["id"] for d in response.json()]
 
 
+def test_endpoints_list_is_empty_before_any_registration():
+    client = make_client([])
+
+    response = client.get("/endpoints")
+    assert ids(response) == []
+    assert response.headers["x-total-count"] == "0"
+    assert response.headers["x-limit"] == "50"
+    assert response.headers["x-offset"] == "0"
+
+
+def test_endpoints_default_page_is_first_50():
+    client = make_client([])
+    expected = [
+        register(client, url=f"https://example.com/hooks-{index}")["id"]
+        for index in range(55)
+    ]
+
+    response = client.get("/endpoints")
+    assert ids(response) == expected[:50]
+    assert response.headers["x-total-count"] == "55"
+    assert response.headers["x-limit"] == "50"
+    assert response.headers["x-offset"] == "0"
+
+
+def test_endpoints_limit_offset_pages_have_no_overlap_or_gap():
+    client = make_client([])
+    expected = [
+        register(client, url=f"https://example.com/hooks-{index}")["id"]
+        for index in range(7)
+    ]
+
+    responses = [
+        client.get("/endpoints", params={"limit": 3, "offset": offset})
+        for offset in (0, 3, 6)
+    ]
+    pages = [ids(response) for response in responses]
+    assert [len(page) for page in pages] == [3, 3, 1]
+    assert [endpoint_id for page in pages for endpoint_id in page] == expected
+    assert responses[0].headers["x-total-count"] == "7"
+    assert responses[0].headers["x-limit"] == "3"
+    assert responses[0].headers["x-offset"] == "0"
+
+    # Bare list of public endpoints, secrets never shown.
+    assert all(
+        set(endpoint) == {"id", "url", "event_types", "active", "created_at"}
+        for response in responses
+        for endpoint in response.json()
+    )
+
+    # Past the end is an empty page, not an error.
+    response = client.get("/endpoints", params={"limit": 3, "offset": 7})
+    assert ids(response) == []
+    assert response.headers["x-total-count"] == "7"
+
+
+def test_endpoints_active_filter_with_pagination():
+    client = make_client([])
+    registered = [
+        register(client, url=f"https://example.com/hooks-{index}")["id"]
+        for index in range(6)
+    ]
+    # Disable every second endpoint: active, inactive, active...
+    for endpoint_id in registered[1::2]:
+        response = client.patch(f"/endpoints/{endpoint_id}", json={"active": False})
+        assert response.status_code == 200
+    active = registered[::2]
+    inactive = registered[1::2]
+
+    first = client.get(
+        "/endpoints", params={"active": "true", "limit": 2, "offset": 0}
+    )
+    assert ids(first) == active[:2]
+    assert first.headers["x-total-count"] == "3"
+    assert all(endpoint["active"] is True for endpoint in first.json())
+
+    second = client.get(
+        "/endpoints", params={"active": "true", "limit": 2, "offset": 2}
+    )
+    assert ids(second) == active[2:]
+
+    response = client.get("/endpoints", params={"active": "false"})
+    assert ids(response) == inactive
+    assert response.headers["x-total-count"] == "3"
+    assert all(endpoint["active"] is False for endpoint in response.json())
+    assert all("secret" not in endpoint for endpoint in response.json())
+
+
+def test_endpoints_invalid_active_filter_is_rejected():
+    client = make_client([])
+    assert client.get("/endpoints", params={"active": "maybe"}).status_code == 422
+
+
 def test_deliveries_default_page_is_first_50():
     client = make_client([200] * 55)
     register(client)
@@ -200,7 +292,9 @@ def test_events_list_requires_api_key_when_configured():
         {"offset": "xyz"},
     ],
 )
-@pytest.mark.parametrize("path", ["/events", "/deliveries", "/dead-letters"])
+@pytest.mark.parametrize(
+    "path", ["/endpoints", "/events", "/deliveries", "/dead-letters"]
+)
 def test_invalid_pagination_params_are_rejected(path, params):
     client = make_client([200])
     assert client.get(path, params=params).status_code == 422

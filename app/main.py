@@ -113,8 +113,17 @@ def create_app(
         return endpoint.public(include_secret=True)
 
     @app.get("/endpoints", dependencies=protected)
-    def list_endpoints():
-        return [e.public() for e in store.list_endpoints()]
+    def list_endpoints(
+        response: Response,
+        active: bool | None = None,
+        limit: int = Query(default=50, ge=1, le=200),
+        offset: int = Query(default=0, ge=0),
+    ):
+        rows, total = store.list_endpoints_page(
+            active=active, limit=limit, offset=offset
+        )
+        page_headers(response, total, limit, offset)
+        return [e.public() for e in rows]
 
     @app.get("/endpoints/{endpoint_id}", dependencies=protected)
     def get_endpoint(endpoint_id: str):

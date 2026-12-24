@@ -400,6 +400,25 @@ class Store:
         with self._lock:
             return sorted(self.endpoints.values(), key=lambda e: e.created_at)
 
+    def list_endpoints_page(
+        self,
+        active: bool | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[list[Endpoint], int]:
+        """One page of endpoints plus the filtered total, oldest first.
+
+        The active filter applies before paging, and the page and the
+        total are read under one lock so they agree with each other.
+        Internal callers that need every endpoint (delivery fan out)
+        keep using list_endpoints.
+        """
+        with self._lock:
+            rows = sorted(self.endpoints.values(), key=lambda e: e.created_at)
+            if active is not None:
+                rows = [e for e in rows if e.active == active]
+            return rows[offset : offset + limit], len(rows)
+
     def delete_endpoint(self, endpoint_id: str) -> bool:
         with self._lock:
             if endpoint_id not in self.endpoints:
