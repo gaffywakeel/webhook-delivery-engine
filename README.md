@@ -65,6 +65,7 @@ The body is canonical JSON with sorted keys:
 | GET | `/deliveries/{id}` | One delivery with its full attempt log |
 | POST | `/deliveries/{id}/replay` | Replay as a fresh linked delivery |
 | GET | `/dead-letters` | Deliveries that ran out of retries, paged with `?limit=` and `?offset=` |
+| GET | `/stats` | Summary counts: endpoints, events, deliveries by status, attempts |
 | POST | `/worker/run-due` | Attempt every retry that is due now |
 
 The endpoint list, event list, delivery log and dead letters are
@@ -81,6 +82,26 @@ headers instead:
 `X-Total-Count` (rows matching the filters), `X-Limit` and
 `X-Offset`. There is a next page when `offset + limit` is below
 `X-Total-Count`.
+
+`GET /stats` returns one summary of the whole store, counts only,
+no secrets or payloads:
+
+```json
+{
+  "endpoints": {"total": 3, "active": 2, "inactive": 1},
+  "events": {"total": 12},
+  "deliveries": {
+    "total": 20,
+    "by_status": {"pending": 1, "delivered": 15, "retrying": 3, "dead_letter": 1}
+  },
+  "attempts": {"total": 27}
+}
+```
+
+All four delivery statuses are always present, zero filled when
+nothing is in that state, so a client never has to guess whether a
+missing key means zero. Like every route except `/health`, it
+needs the API key when one is set.
 
 Set `WEBHOOK_API_KEY` in the environment to require an `X-API-Key`
 header on every route except `/health`. Leave it unset only for local
@@ -208,13 +229,16 @@ curl -X POST localhost:8000/events \
 .venv/bin/python -m pytest -q
 ```
 
-90 tests cover signing (round trip, tampered body, wrong secret, stale
+94 tests cover signing (round trip, tampered body, wrong secret, stale
 timestamp, malformed header), the retry schedule (doubling, cap,
 jitter bounds, exhaustion), the API (registration, fan out to matching
 endpoints only, idempotency, retry then success, disabled endpoints,
-API key), endpoint list pagination (empty list, default page, paging
-with no overlap or gap and no secrets, active filter combined with
-paging, invalid limit, offset and active values), event list
+API key), the stats summary (empty store all zeros, a mixed store
+counted exactly with no secret in the response, API key, counts
+surviving a SQLite restart), endpoint list pagination (empty list,
+default page, paging with no overlap or gap and no secrets, active
+filter combined with paging, invalid limit, offset and active
+values), event list
 pagination (empty list, paging with no overlap
 or gap, exact type filter combined with paging, invalid limit and
 offset, API key), delivery log pagination (default page, paging with
