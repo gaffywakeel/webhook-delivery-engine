@@ -233,6 +233,13 @@ def create_app(
         page_headers(response, total, limit, offset)
         return [d.public() for d in rows]
 
+    # Stats -----------------------------------------------------------
+    @app.get("/stats", dependencies=protected)
+    def stats():
+        """Summary counts: endpoints, events, deliveries by status,
+        and total attempts. Counts only, no secrets or payloads."""
+        return store.stats()
+
     # Worker ----------------------------------------------------------
     @app.post("/worker/run-due", dependencies=protected)
     def run_due():

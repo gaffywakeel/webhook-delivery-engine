@@ -103,6 +103,9 @@ class Attempt:
 #   delivered    receiver returned 2xx
 #   retrying     failed, next attempt scheduled
 #   dead_letter  failed for the last time, needs a human or a replay
+DELIVERY_STATUSES = ("pending", "delivered", "retrying", "dead_letter")
+
+
 @dataclass
 class Delivery:
     id: str
@@ -541,3 +544,33 @@ class Store:
             for d in self.list_deliveries(status="retrying")
             if d.next_attempt_at is not None and d.next_attempt_at <= now
         ]
+
+    # Stats -----------------------------------------------------------
+    def stats(self) -> dict:
+        """Summary counts for the whole store, read under one lock so
+        the numbers agree with each other. Every delivery status is
+        present, zero filled when nothing is in that state. Counts
+        only, never endpoint secrets or payloads. Works the same in
+        memory and with SQLite, since persisted rows are loaded into
+        memory at startup and every change is written through."""
+        with self._lock:
+            active = sum(1 for e in self.endpoints.values() if e.active)
+            by_status = {status: 0 for status in DELIVERY_STATUSES}
+            attempts = 0
+            for delivery in self.deliveries.values():
+                if delivery.status in by_status:
+                    by_status[delivery.status] += 1
+                attempts += len(delivery.attempts)
+            return {
+                "endpoints": {
+                    "total": len(self.endpoints),
+                    "active": active,
+                    "inactive": len(self.endpoints) - active,
+                },
+                "events": {"total": len(self.events)},
+                "deliveries": {
+                    "total": len(self.deliveries),
+                    "by_status": by_status,
+                },
+                "attempts": {"total": attempts},
+            }
