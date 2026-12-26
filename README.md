@@ -61,10 +61,10 @@ The body is canonical JSON with sorted keys:
 | POST | `/events` | Publish an event, fan out and attempt delivery |
 | GET | `/events` | Event list, filter with `?type=`, paged with `?limit=` and `?offset=` |
 | GET | `/events/{id}` | Event plus its deliveries |
-| GET | `/deliveries` | Delivery log, filter with `?status=` or `?event_id=`, paged with `?limit=` and `?offset=` |
+| GET | `/deliveries` | Delivery log, filter with `?status=`, `?event_id=` or `?endpoint_id=`, paged with `?limit=` and `?offset=` |
 | GET | `/deliveries/{id}` | One delivery with its full attempt log |
 | POST | `/deliveries/{id}/replay` | Replay as a fresh linked delivery |
-| GET | `/dead-letters` | Deliveries that ran out of retries, paged with `?limit=` and `?offset=` |
+| GET | `/dead-letters` | Deliveries that ran out of retries, filter with `?endpoint_id=`, paged with `?limit=` and `?offset=` |
 | GET | `/stats` | Summary counts: endpoints, events, deliveries by status, attempts |
 | POST | `/worker/run-due` | Attempt every retry that is due now |
 
@@ -73,10 +73,15 @@ paged so one response never grows without bound. All accept
 `limit` (default 50, min 1, max 200) and `offset` (default 0,
 min 0); out of range values get a 422. Rows stay oldest first,
 and the filters (`active` for endpoints, `type` for events,
-`status` and `event_id` for deliveries) apply before paging. The
-`type` filter is an exact match, and `active` takes `true` or
-`false`. The body is a bare list, exactly as before pagination,
-so existing clients keep working unchanged, and endpoint secrets
+`status`, `event_id` and `endpoint_id` for deliveries, and
+`endpoint_id` for dead letters) apply before paging, so
+`X-Total-Count` counts only matching rows. Delivery filters
+intersect: a row must match every filter given, so
+`?endpoint_id=...&status=delivered` shows one endpoint's delivered
+rows only. An unknown `endpoint_id` is an empty page with a total
+of 0, not a 404. The `type` filter is an exact match, and `active`
+takes `true` or `false`. The body is a bare list, exactly as before
+pagination, so existing clients keep working unchanged, and endpoint secrets
 are never in it. The page facts come back in
 headers instead:
 `X-Total-Count` (rows matching the filters), `X-Limit` and
@@ -229,7 +234,7 @@ curl -X POST localhost:8000/events \
 .venv/bin/python -m pytest -q
 ```
 
-94 tests cover signing (round trip, tampered body, wrong secret, stale
+101 tests cover signing (round trip, tampered body, wrong secret, stale
 timestamp, malformed header), the retry schedule (doubling, cap,
 jitter bounds, exhaustion), the API (registration, fan out to matching
 endpoints only, idempotency, retry then success, disabled endpoints,
@@ -243,10 +248,15 @@ pagination (empty list, paging with no overlap
 or gap, exact type filter combined with paging, invalid limit and
 offset, API key), delivery log pagination (default page, paging with
 no overlap or gap, filters combined with paging, invalid limit and
-offset, dead letter paging), replay plus dead letter behaviour,
+offset, dead letter paging), the `endpoint_id` filter on deliveries
+and dead letters (alone, intersected with `status` and `event_id`,
+applied before paging so the total is the filtered count, unknown id
+as an empty page, API key still required, no secret in the body),
+replay plus dead letter behaviour,
 SQLite persistence
 across restarts (endpoints, events, attempt logs, retry schedules,
-dead letters, replays and idempotency keys, plus the in memory
+dead letters, replays, idempotency keys and the `endpoint_id`
+filter, plus the in memory
 default), and the SSRF guard
 (private and metadata addresses, numeric IP spellings, credentials in
 URLs, resolved private answers, no redirect following, and the local
