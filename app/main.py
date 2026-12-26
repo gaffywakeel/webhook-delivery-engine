@@ -198,11 +198,16 @@ def create_app(
         response: Response,
         status: str | None = None,
         event_id: str | None = None,
+        endpoint_id: str | None = None,
         limit: int = Query(default=50, ge=1, le=200),
         offset: int = Query(default=0, ge=0),
     ):
         rows, total = store.list_deliveries_page(
-            status=status, event_id=event_id, limit=limit, offset=offset
+            status=status,
+            event_id=event_id,
+            endpoint_id=endpoint_id,
+            limit=limit,
+            offset=offset,
         )
         page_headers(response, total, limit, offset)
         return [d.public() for d in rows]
@@ -224,11 +229,15 @@ def create_app(
     @app.get("/dead-letters", dependencies=protected)
     def list_dead_letters(
         response: Response,
+        endpoint_id: str | None = None,
         limit: int = Query(default=50, ge=1, le=200),
         offset: int = Query(default=0, ge=0),
     ):
         rows, total = store.list_deliveries_page(
-            status="dead_letter", limit=limit, offset=offset
+            status="dead_letter",
+            endpoint_id=endpoint_id,
+            limit=limit,
+            offset=offset,
         )
         page_headers(response, total, limit, offset)
         return [d.public() for d in rows]

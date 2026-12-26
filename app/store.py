@@ -504,38 +504,56 @@ class Store:
             return self.deliveries.get(delivery_id)
 
     def _delivery_rows(
-        self, status: str | None = None, event_id: str | None = None
+        self,
+        status: str | None = None,
+        event_id: str | None = None,
+        endpoint_id: str | None = None,
     ) -> list[Delivery]:
-        """Filtered deliveries, oldest first. Caller holds the lock."""
+        """Filtered deliveries, oldest first. Caller holds the lock.
+
+        Filters intersect: a row must match every filter given. An
+        unknown event or endpoint id simply matches nothing.
+        """
         rows = sorted(self.deliveries.values(), key=lambda d: d.created_at)
         if status:
             rows = [d for d in rows if d.status == status]
         if event_id:
             rows = [d for d in rows if d.event_id == event_id]
+        if endpoint_id:
+            rows = [d for d in rows if d.endpoint_id == endpoint_id]
         return rows
 
     def list_deliveries(
-        self, status: str | None = None, event_id: str | None = None
+        self,
+        status: str | None = None,
+        event_id: str | None = None,
+        endpoint_id: str | None = None,
     ) -> list[Delivery]:
         with self._lock:
-            return self._delivery_rows(status=status, event_id=event_id)
+            return self._delivery_rows(
+                status=status, event_id=event_id, endpoint_id=endpoint_id
+            )
 
     def list_deliveries_page(
         self,
         status: str | None = None,
         event_id: str | None = None,
+        endpoint_id: str | None = None,
         limit: int = 50,
         offset: int = 0,
     ) -> tuple[list[Delivery], int]:
         """One page of the delivery log plus the filtered total.
 
-        Same oldest first ordering as list_deliveries. The page and
-        the total are read under one lock so they agree with each
-        other. Internal callers that need every row (due retries,
-        one event's deliveries) keep using list_deliveries.
+        Same oldest first ordering as list_deliveries. The filters
+        apply before paging, so the total counts only matching rows.
+        The page and the total are read under one lock so they agree
+        with each other. Internal callers that need every row (due
+        retries, one event's deliveries) keep using list_deliveries.
         """
         with self._lock:
-            rows = self._delivery_rows(status=status, event_id=event_id)
+            rows = self._delivery_rows(
+                status=status, event_id=event_id, endpoint_id=endpoint_id
+            )
             return rows[offset : offset + limit], len(rows)
 
     def due_deliveries(self, now: datetime) -> list[Delivery]:

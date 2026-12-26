@@ -183,3 +183,44 @@ def test_in_memory_is_still_the_default(monkeypatch):
     # An empty path forces in memory even when the variable is set.
     monkeypatch.setenv("WEBHOOK_DB_PATH", "/tmp/should-not-be-used.db")
     assert Store(db_path="").db_path is None
+
+
+def test_endpoint_id_filter_survives_sqlite_restart(tmp_path):
+    db_path = tmp_path / "filter.db"
+    store = Store(db_path=db_path)
+    # First endpoint fails once and dead letters, second delivers.
+    client = TestClient(
+        create_app(store=store, sender=FakeSender([500, 200]), max_attempts=1)
+    )
+    first = client.post(
+        "/endpoints", json={"url": "https://example.com/hooks-a"}
+    ).json()
+    second = client.post(
+        "/endpoints", json={"url": "https://example.com/hooks-b"}
+    ).json()
+    published = client.post(
+        "/events", json={"type": "order.created", "payload": {"order_id": 1}}
+    ).json()
+    first_delivery, second_delivery = [d["id"] for d in published["deliveries"]]
+    store.close()
+
+    # Restart on the same file: the filter reads the loaded rows.
+    reopened = Store(db_path=db_path)
+    client2 = TestClient(create_app(store=reopened, sender=FakeSender([])))
+
+    response = client2.get("/deliveries", params={"endpoint_id": first["id"]})
+    assert [d["id"] for d in response.json()] == [first_delivery]
+    assert response.headers["x-total-count"] == "1"
+    assert first["secret"] not in response.text
+
+    response = client2.get("/deliveries", params={"endpoint_id": second["id"]})
+    assert [d["id"] for d in response.json()] == [second_delivery]
+
+    response = client2.get("/dead-letters", params={"endpoint_id": first["id"]})
+    assert [d["id"] for d in response.json()] == [first_delivery]
+    assert response.headers["x-total-count"] == "1"
+
+    response = client2.get("/dead-letters", params={"endpoint_id": second["id"]})
+    assert response.json() == []
+    assert response.headers["x-total-count"] == "0"
+    reopened.close()
