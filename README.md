@@ -12,6 +12,9 @@ Built with Python and FastAPI. No dashboard yet. API only for now.
 1. You register an endpoint: a URL, the event types it wants, and an
    optional secret. If you do not pass a secret, one is generated and
    returned once in the create response. Later reads never show it.
+   If a secret leaks or you just want a fresh one, rotate it with
+   `POST /endpoints/{id}/rotate-secret`: a new secret is generated
+   for you and returned once in that response, the same way.
 2. You publish an event with a type and a JSON payload.
 3. The engine creates one delivery per matching active endpoint and tries
    each one right away.
@@ -42,6 +45,19 @@ check the timestamp is recent (5 minutes is the default tolerance in
 `app/signing.py`), and reject anything that does not match. The
 `verify_signature` helper in `app/signing.py` shows the exact check.
 
+Rotating a secret takes effect at once, with no grace period where
+both secrets work. The engine signs with the endpoint's current
+secret at the moment of each attempt, so every attempt after a
+rotation uses the new secret, including retries and replays of
+deliveries created before it. An attempt already signed and in
+flight keeps the signature it was sent with. Update the receiver
+with the new secret right away: attempts that reach it before the
+update fail signature checks there, and if the receiver rejects
+them they simply retry later, still signed with the new secret.
+With SQLite persistence on, the new secret is written to the
+database before the rotation response returns, so a restart keeps
+it and the old secret stays gone.
+
 The body is canonical JSON with sorted keys:
 
 ```json
@@ -57,6 +73,7 @@ The body is canonical JSON with sorted keys:
 | GET | `/endpoints` | List endpoints, no secrets, filter with `?active=true` or `?active=false`, paged with `?limit=` and `?offset=` |
 | GET | `/endpoints/{id}` | One endpoint |
 | PATCH | `/endpoints/{id}` | Enable, disable, or change event types |
+| POST | `/endpoints/{id}/rotate-secret` | Replace the signing secret, returns the new one once with the endpoint id |
 | DELETE | `/endpoints/{id}` | Remove an endpoint |
 | POST | `/events` | Publish an event, fan out and attempt delivery |
 | GET | `/events` | Event list, filter with `?type=`, paged with `?limit=` and `?offset=` |
@@ -157,7 +174,11 @@ deploy. The guard resolves and then connects in two steps, so if
 untrusted users can register endpoints, also block private ranges
 with egress rules on the host. Endpoint secrets are held in plain
 form in process memory, and in the database file when persistence
-is on. They are not encrypted. See `SECURITY.md` for the full list
+is on. They are not encrypted. A secret is shown only twice in its
+life: once when the endpoint is registered, and once in the
+response that rotates it. If one leaks, rotate it and update the
+receiver straight away, since the old secret stops signing from
+the next attempt on. See `SECURITY.md` for the full list
 and a deploy checklist.
 
 ## Delivery states
@@ -234,12 +255,16 @@ curl -X POST localhost:8000/events \
 .venv/bin/python -m pytest -q
 ```
 
-101 tests cover signing (round trip, tampered body, wrong secret, stale
+108 tests cover signing (round trip, tampered body, wrong secret, stale
 timestamp, malformed header), the retry schedule (doubling, cap,
 jitter bounds, exhaustion), the API (registration, fan out to matching
 endpoints only, idempotency, retry then success, disabled endpoints,
-API key), the stats summary (empty store all zeros, a mixed store
-counted exactly with no secret in the response, API key, counts
+API key), secret rotation (fresh secret returned once, later
+deliveries and waiting retries signing with the new secret and not
+the old, persistence across a SQLite restart, API key, unknown
+endpoint, list and get never exposing it), the stats summary (empty
+store all zeros, a mixed store counted exactly with no secret in
+the response, API key, counts
 surviving a SQLite restart), endpoint list pagination (empty list,
 default page, paging with no overlap or gap and no secrets, active
 filter combined with paging, invalid limit, offset and active

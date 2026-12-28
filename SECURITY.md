@@ -8,8 +8,12 @@ Read this before deploying it anywhere public.
 - Every delivery is signed with HMAC SHA256 over the timestamp and
   the raw body. Receivers should verify the signature and reject
   stale timestamps. `verify_signature` in `app/signing.py` shows how.
-- Endpoint secrets are returned once at registration and never shown
-  in later reads.
+- Endpoint secrets are returned once at registration and once in
+  the response that rotates them (`POST /endpoints/{id}/rotate-secret`),
+  and never shown in later reads. Rotation takes effect at once
+  with no grace period: attempts after it, retries included, sign
+  with the new secret, so update the receiver right away. Rotate
+  straight away if a secret leaks.
 - Endpoint URLs pass an SSRF guard (`app/ssrf.py`). Private,
   loopback, link local and cloud metadata addresses are refused at
   registration, and the sender resolves the hostname again right
