@@ -146,6 +146,16 @@ def create_app(
         store.save_endpoint(endpoint)
         return endpoint.public()
 
+    @app.post("/endpoints/{endpoint_id}/rotate-secret", dependencies=protected)
+    def rotate_endpoint_secret(endpoint_id: str):
+        endpoint = store.rotate_endpoint_secret(endpoint_id)
+        if endpoint is None:
+            raise HTTPException(404, "endpoint not found")
+        # The new secret is returned once here, like at registration.
+        # Later reads never include it, and the old secret stops being
+        # used for signing from the next attempt on, retries included.
+        return {"id": endpoint.id, "secret": endpoint.secret}
+
     @app.delete("/endpoints/{endpoint_id}", status_code=204, dependencies=protected)
     def delete_endpoint(endpoint_id: str):
         if not store.delete_endpoint(endpoint_id):

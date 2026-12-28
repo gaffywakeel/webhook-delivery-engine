@@ -395,6 +395,28 @@ class Store:
             self.endpoints[endpoint.id] = endpoint
         return endpoint
 
+    def rotate_endpoint_secret(self, endpoint_id: str) -> Endpoint | None:
+        """Replace an endpoint secret with a fresh generated one.
+
+        The new secret is persisted before this returns, so a restart
+        keeps it and the old secret is gone. There is no grace period
+        where both secrets work: the delivery engine reads the current
+        secret at attempt time, so every attempt made after rotation,
+        including retries and replays of older deliveries, signs with
+        the new secret. An attempt already signed and in flight keeps
+        the signature it was sent with. Returns None for an unknown id.
+        """
+        with self._lock:
+            endpoint = self.endpoints.get(endpoint_id)
+            if endpoint is None:
+                return None
+            new_secret = f"whsec_{secrets.token_urlsafe(32)}"
+            while new_secret == endpoint.secret:
+                new_secret = f"whsec_{secrets.token_urlsafe(32)}"
+            endpoint.secret = new_secret
+            self._persist_endpoint(endpoint)
+            return endpoint
+
     def get_endpoint(self, endpoint_id: str) -> Endpoint | None:
         with self._lock:
             return self.endpoints.get(endpoint_id)
