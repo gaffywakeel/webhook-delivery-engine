@@ -74,6 +74,7 @@ The body is canonical JSON with sorted keys:
 | GET | `/endpoints/{id}` | One endpoint |
 | PATCH | `/endpoints/{id}` | Enable, disable, or change event types |
 | POST | `/endpoints/{id}/rotate-secret` | Replace the signing secret, returns the new one once with the endpoint id |
+| POST | `/endpoints/{id}/test` | Send one signed test delivery to this endpoint only |
 | DELETE | `/endpoints/{id}` | Remove an endpoint |
 | POST | `/events` | Publish an event, fan out and attempt delivery |
 | GET | `/events` | Event list, filter with `?type=`, paged with `?limit=` and `?offset=` |
@@ -84,6 +85,21 @@ The body is canonical JSON with sorted keys:
 | GET | `/dead-letters` | Deliveries that ran out of retries, filter with `?endpoint_id=`, paged with `?limit=` and `?offset=` |
 | GET | `/stats` | Summary counts: endpoints, events, deliveries by status, attempts |
 | POST | `/worker/run-due` | Attempt every retry that is due now |
+
+`POST /endpoints/{id}/test` sends one signed test delivery to that
+endpoint alone, so you can check a receiver is up and verifying
+signatures before real events flow. The event type is
+`endpoint.test` and the payload says it is a test. It ignores the
+endpoint's event type subscriptions and never reaches other
+endpoints, even ones that take every type. A disabled endpoint
+returns 409 and nothing is sent, so a test cannot wake an endpoint
+that was switched off; enable it first. An unknown id is a 404.
+The response carries the event and delivery with their ids and
+status, and never the secret. The test delivery is a normal
+delivery in every other way: signed the same, logged the same, and
+retried with backoff if the receiver fails, so it shows up in the
+delivery log and dead letters like any other. Each call sends a
+fresh ping, like a replay, so there is no idempotency key to pass.
 
 The endpoint list, event list, delivery log and dead letters are
 paged so one response never grows without bound. All accept
@@ -255,11 +271,15 @@ curl -X POST localhost:8000/events \
 .venv/bin/python -m pytest -q
 ```
 
-108 tests cover signing (round trip, tampered body, wrong secret, stale
+115 tests cover signing (round trip, tampered body, wrong secret, stale
 timestamp, malformed header), the retry schedule (doubling, cap,
 jitter bounds, exhaustion), the API (registration, fan out to matching
 endpoints only, idempotency, retry then success, disabled endpoints,
-API key), secret rotation (fresh secret returned once, later
+API key), endpoint test ping (signed delivery to the target only even when
+another endpoint takes every type, inactive endpoint 409 with
+nothing sent, unknown endpoint 404, API key, no secret in the
+response, a failed ping retrying through the normal worker, each
+ping fresh), secret rotation (fresh secret returned once, later
 deliveries and waiting retries signing with the new secret and not
 the old, persistence across a SQLite restart, API key, unknown
 endpoint, list and get never exposing it), the stats summary (empty
