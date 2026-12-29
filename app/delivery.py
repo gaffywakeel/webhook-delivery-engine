@@ -20,6 +20,14 @@ from .signing import SIGNATURE_HEADER, sign_payload
 from .ssrf import BlockedUrlError, check_resolved_host
 from .store import Attempt, Delivery, Endpoint, Event, Store, utcnow
 
+class EndpointNotFoundError(Exception):
+    """The endpoint id does not exist."""
+
+
+class EndpointInactiveError(Exception):
+    """The endpoint exists but is disabled, so nothing is sent."""
+
+
 TIMEOUT_SECONDS = 10
 MAX_RESPONSE_EXCERPT = 500
 
@@ -126,6 +134,37 @@ class DeliveryEngine:
                 self.attempt(delivery)
                 deliveries.append(delivery)
         return event, deliveries, True
+
+    def send_test(self, endpoint_id: str) -> tuple[Event, Delivery]:
+        """Send one signed test delivery to a single endpoint.
+
+        The test ignores the endpoint's event type subscriptions, since
+        checking a receiver should work whatever it subscribed to, but
+        it never fans out: only this endpoint gets a delivery, even if
+        other endpoints take every event type. A disabled endpoint gets
+        nothing and raises EndpointInactiveError, so a test cannot wake
+        an endpoint its owner switched off. Each call is a fresh ping,
+        like a replay, so there is no idempotency key: pressing test
+        twice sends two pings on purpose. The delivery itself is a
+        normal one, signed, logged and retried on failure exactly like
+        a published event.
+        """
+        endpoint = self.store.get_endpoint(endpoint_id)
+        if endpoint is None:
+            raise EndpointNotFoundError(endpoint_id)
+        if not endpoint.active:
+            raise EndpointInactiveError(endpoint_id)
+        event, _ = self.store.create_event(
+            "endpoint.test",
+            {
+                "test": True,
+                "endpoint_id": endpoint.id,
+                "message": "This is a test delivery from the webhook engine.",
+            },
+        )
+        delivery = self.store.create_delivery(event.id, endpoint.id)
+        self.attempt(delivery)
+        return event, delivery
 
     def attempt(self, delivery: Delivery) -> Delivery:
         """Make one delivery attempt and update status and schedule."""

@@ -23,7 +23,12 @@ import re
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 
-from .delivery import DeliveryEngine, Sender
+from .delivery import (
+    DeliveryEngine,
+    EndpointInactiveError,
+    EndpointNotFoundError,
+    Sender,
+)
 from .ssrf import BlockedUrlError, check_endpoint_url
 from .store import Store
 
@@ -155,6 +160,28 @@ def create_app(
         # Later reads never include it, and the old secret stops being
         # used for signing from the next attempt on, retries included.
         return {"id": endpoint.id, "secret": endpoint.secret}
+
+    @app.post(
+        "/endpoints/{endpoint_id}/test", status_code=202, dependencies=protected
+    )
+    def test_endpoint(endpoint_id: str):
+        """Send one signed test delivery to this endpoint only.
+
+        Ignores event type subscriptions and never reaches other
+        endpoints. A disabled endpoint returns 409 and nothing is
+        sent, so a test cannot wake an endpoint that was switched
+        off. The response carries the event and delivery, ids and
+        status included, and never the secret.
+        """
+        try:
+            event, delivery = engine.send_test(endpoint_id)
+        except EndpointNotFoundError:
+            raise HTTPException(404, "endpoint not found") from None
+        except EndpointInactiveError:
+            raise HTTPException(
+                409, "endpoint is inactive, enable it before sending a test"
+            ) from None
+        return {"event": event.public(), "delivery": delivery.public()}
 
     @app.delete("/endpoints/{endpoint_id}", status_code=204, dependencies=protected)
     def delete_endpoint(endpoint_id: str):
