@@ -10,7 +10,7 @@ import random
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Callable
 from urllib.parse import urlparse
@@ -37,6 +37,39 @@ class SendResult:
     status_code: int | None
     body: str = ""
     error: str | None = None
+    # Response headers, when the sender captured them. Defaults to
+    # empty so senders written before headers existed keep working.
+    # The engine reads Retry-After from here on 429 and 503 replies.
+    headers: dict = field(default_factory=dict)
+
+
+# Statuses where a receiver's Retry-After header is honored. On any
+# other failure the header is ignored and plain backoff applies.
+RETRY_AFTER_STATUSES = (429, 503)
+
+
+def _response_headers(headers) -> dict:
+    """Response headers as a plain dict, empty when there are none."""
+    if headers is None:
+        return {}
+    try:
+        return {str(name): str(value) for name, value in headers.items()}
+    except AttributeError:
+        return {}
+
+
+def _retry_after_header(headers) -> str | None:
+    """The Retry-After value from response headers, any casing."""
+    if not headers:
+        return None
+    try:
+        items = headers.items()
+    except AttributeError:
+        return None
+    for name, value in items:
+        if str(name).lower() == "retry-after":
+            return value
+    return None
 
 
 # sender(url, body_bytes, headers) -> SendResult
@@ -76,10 +109,20 @@ def urllib_sender(
     try:
         with opener.open(request, timeout=TIMEOUT_SECONDS) as response:
             text = response.read(MAX_RESPONSE_EXCERPT).decode("utf-8", "replace")
-            return SendResult(status_code=response.status, body=text)
+            return SendResult(
+                status_code=response.status,
+                body=text,
+                headers=_response_headers(getattr(response, "headers", None)),
+            )
     except urllib.error.HTTPError as exc:
         text = exc.read(MAX_RESPONSE_EXCERPT).decode("utf-8", "replace")
-        return SendResult(status_code=exc.code, body=text)
+        return SendResult(
+            status_code=exc.code,
+            body=text,
+            headers=_response_headers(
+                getattr(exc, "headers", None) or getattr(exc, "hdrs", None)
+            ),
+        )
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         return SendResult(status_code=None, error=str(exc))
 
@@ -216,8 +259,19 @@ class DeliveryEngine:
             delivery.next_attempt_at = None
         else:
             delivery.status = "retrying"
+            # A 429 or 503 receiver can ask for a longer wait with
+            # Retry-After. Other statuses ignore the header, and a
+            # sender that returns no headers keeps plain backoff.
+            retry_after = None
+            if result.status_code in RETRY_AFTER_STATUSES:
+                retry_after = _retry_after_header(
+                    getattr(result, "headers", None)
+                )
             delivery.next_attempt_at = retry_policy.next_attempt_at(
-                len(delivery.attempts), now=self.clock(), rng=self.rng
+                len(delivery.attempts),
+                now=self.clock(),
+                rng=self.rng,
+                retry_after=retry_after,
             )
         return self.store.save_delivery(delivery)
 
