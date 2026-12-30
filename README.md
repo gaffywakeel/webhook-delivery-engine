@@ -23,6 +23,14 @@ Built with Python and FastAPI. No dashboard yet. API only for now.
 5. Retries use exponential backoff with jitter: 30s, 60s, 120s, 240s,
    480s, capped at 1 hour, plus up to 20 percent jitter. After 6 failed
    attempts the delivery moves to dead letter and stops retrying.
+   A receiver that answers 429 or 503 can ask for a longer wait with
+   a `Retry-After` header, in seconds or as an HTTP date. The next
+   attempt then runs at whichever is later, the normal backoff or
+   the time the receiver asked for, with the receiver's ask capped
+   at 1 hour from the failed attempt so it cannot park a delivery
+   forever. Invalid, negative or past values are ignored, other
+   status codes ignore the header, and `Retry-After` never adds
+   attempts: an exhausted delivery still dead letters.
 6. Any delivery can be replayed. Replay creates a fresh delivery linked
    to the original with `replay_of`, so the old log is never rewritten.
 
@@ -183,6 +191,10 @@ endpoint URLs pass an SSRF guard in `app/ssrf.py`:
   refuses if any answer is not a public address.
 - Redirects are never followed. A 3xx counts as a failed attempt, so
   a public URL cannot bounce a delivery into a private network.
+- A receiver's `Retry-After` ask is capped at 1 hour, so a hostile
+  or broken receiver cannot park a delivery in the retry queue
+  forever, and it only ever delays the next attempt. It never adds
+  attempts and never changes where the request goes.
 
 For local development against a receiver on your own machine, set
 `WEBHOOK_ALLOW_PRIVATE_ENDPOINTS=1`. Never set it on a public
@@ -211,8 +223,9 @@ receiver said on every try.
 ## Design notes
 
 - `app/signing.py`: signing and verification, pure functions, no I/O.
-- `app/retry.py`: backoff schedule, pure functions. Attempt numbers are
-  1 based. Jitter takes an injectable random source so tests are exact.
+- `app/retry.py`: backoff schedule and `Retry-After` parsing, pure
+  functions. Attempt numbers are 1 based. Jitter takes an injectable
+  random source so tests are exact.
 - `app/store.py`: endpoints, events, deliveries, idempotency keys.
   In memory by default, or persisted to SQLite when `WEBHOOK_DB_PATH`
   is set, behind the same small class either way so the API and the
@@ -271,9 +284,15 @@ curl -X POST localhost:8000/events \
 .venv/bin/python -m pytest -q
 ```
 
-115 tests cover signing (round trip, tampered body, wrong secret, stale
+129 tests cover signing (round trip, tampered body, wrong secret, stale
 timestamp, malformed header), the retry schedule (doubling, cap,
-jitter bounds, exhaustion), the API (registration, fan out to matching
+jitter bounds, exhaustion), `Retry-After` handling (a 429 or 503 ask
+later than backoff winning in seconds and HTTP date form, a smaller
+ask keeping backoff, invalid, negative and past values ignored, the
+1 hour cap, a 500 ignoring the header, no extra attempts before dead
+letter, success unaffected, and the production sender capturing
+response headers on both success and error replies without following
+redirects), the API (registration, fan out to matching
 endpoints only, idempotency, retry then success, disabled endpoints,
 API key), endpoint test ping (signed delivery to the target only even when
 another endpoint takes every type, inactive endpoint 409 with
