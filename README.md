@@ -33,6 +33,8 @@ Built with Python and FastAPI. No dashboard yet. API only for now.
    attempts: an exhausted delivery still dead letters.
 6. Any delivery can be replayed. Replay creates a fresh delivery linked
    to the original with `replay_of`, so the old log is never rewritten.
+   A delivery that is still waiting can also be cancelled, which stops
+   every future attempt without touching its log.
 
 Publishing accepts an `Idempotency-Key` header. Repeating the same key
 returns the first event and sends nothing new, so a retried publish from
@@ -89,6 +91,7 @@ The body is canonical JSON with sorted keys:
 | GET | `/events/{id}` | Event plus its deliveries |
 | GET | `/deliveries` | Delivery log, filter with `?status=`, `?event_id=` or `?endpoint_id=`, paged with `?limit=` and `?offset=` |
 | GET | `/deliveries/{id}` | One delivery with its full attempt log |
+| POST | `/deliveries/{id}/cancel` | Stop a pending or retrying delivery for good |
 | POST | `/deliveries/{id}/replay` | Replay as a fresh linked delivery |
 | GET | `/dead-letters` | Deliveries that ran out of retries, filter with `?endpoint_id=`, paged with `?limit=` and `?offset=` |
 | GET | `/stats` | Summary counts: endpoints, events, deliveries by status, attempts |
@@ -129,6 +132,20 @@ headers instead:
 `X-Offset`. There is a next page when `offset + limit` is below
 `X-Total-Count`.
 
+`POST /deliveries/{id}/cancel` stops a delivery that has not
+finished yet, for example when a receiver is broken and the retries
+are just noise, or an event should never have gone out. Only
+`pending` and `retrying` deliveries can be cancelled: the status
+becomes `cancelled`, the retry schedule is cleared, the worker
+never picks it up again, and the attempts already made stay in
+the log. Cancelling a delivered, dead letter or already cancelled
+delivery is a 409, since there is nothing left to stop, and an
+unknown id is a 404. If a cancel lands while an attempt is in
+flight, that attempt is still logged when it returns, but the
+cancel stands and no retry is scheduled. A cancelled delivery can
+still be replayed if you change your mind, which sends a fresh
+linked delivery and leaves the cancelled one as it was.
+
 `GET /stats` returns one summary of the whole store, counts only,
 no secrets or payloads:
 
@@ -138,13 +155,13 @@ no secrets or payloads:
   "events": {"total": 12},
   "deliveries": {
     "total": 20,
-    "by_status": {"pending": 1, "delivered": 15, "retrying": 3, "dead_letter": 1}
+    "by_status": {"pending": 1, "delivered": 15, "retrying": 3, "dead_letter": 1, "cancelled": 0}
   },
   "attempts": {"total": 27}
 }
 ```
 
-All four delivery statuses are always present, zero filled when
+All five delivery statuses are always present, zero filled when
 nothing is in that state, so a client never has to guess whether a
 missing key means zero. Like every route except `/health`, it
 needs the API key when one is set.
@@ -215,6 +232,7 @@ and a deploy checklist.
 - `delivered`: receiver returned 2xx
 - `retrying`: failed, next attempt scheduled in `next_attempt_at`
 - `dead_letter`: out of attempts, needs a fix and a replay
+- `cancelled`: stopped by hand while pending or retrying, never retried
 
 Each attempt is logged with its number, time, status code or error,
 duration, and a short response excerpt, so you can see exactly what the
@@ -284,7 +302,7 @@ curl -X POST localhost:8000/events \
 .venv/bin/python -m pytest -q
 ```
 
-129 tests cover signing (round trip, tampered body, wrong secret, stale
+139 tests cover signing (round trip, tampered body, wrong secret, stale
 timestamp, malformed header), the retry schedule (doubling, cap,
 jitter bounds, exhaustion), `Retry-After` handling (a 429 or 503 ask
 later than backoff winning in seconds and HTTP date form, a smaller
@@ -316,7 +334,13 @@ offset, dead letter paging), the `endpoint_id` filter on deliveries
 and dead letters (alone, intersected with `status` and `event_id`,
 applied before paging so the total is the filtered count, unknown id
 as an empty page, API key still required, no secret in the body),
-replay plus dead letter behaviour,
+delivery cancel (a retrying delivery stopped with its log kept and
+the worker sending nothing more, a pending delivery never sent,
+unknown id 404, delivered, dead letter and already cancelled 409,
+API key, no secret in the response, the cancel surviving a SQLite
+restart, a cancel landing mid attempt still standing, and replay
+of a cancelled delivery sending a fresh linked one), replay plus
+dead letter behaviour,
 SQLite persistence
 across restarts (endpoints, events, attempt logs, retry schedules,
 dead letters, replays, idempotency keys and the `endpoint_id`
