@@ -103,7 +103,8 @@ class Attempt:
 #   delivered    receiver returned 2xx
 #   retrying     failed, next attempt scheduled
 #   dead_letter  failed for the last time, needs a human or a replay
-DELIVERY_STATUSES = ("pending", "delivered", "retrying", "dead_letter")
+#   cancelled    stopped by hand before it finished, never retried
+DELIVERY_STATUSES = ("pending", "delivered", "retrying", "dead_letter", "cancelled")
 
 
 @dataclass

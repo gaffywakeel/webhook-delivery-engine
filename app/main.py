@@ -25,6 +25,8 @@ from pydantic import BaseModel, Field
 
 from .delivery import (
     DeliveryEngine,
+    DeliveryNotCancellableError,
+    DeliveryNotFoundError,
     EndpointInactiveError,
     EndpointNotFoundError,
     Sender,
@@ -254,6 +256,24 @@ def create_app(
         delivery = store.get_delivery(delivery_id)
         if delivery is None:
             raise HTTPException(404, "delivery not found")
+        return delivery.public()
+
+    @app.post("/deliveries/{delivery_id}/cancel", dependencies=protected)
+    def cancel_delivery(delivery_id: str):
+        """Stop a pending or retrying delivery for good.
+
+        The attempt log stays, the retry schedule is cleared, and
+        the worker never picks it up again. A delivery that already
+        finished (delivered, dead letter or cancelled) is a 409.
+        """
+        try:
+            delivery = engine.cancel(delivery_id)
+        except DeliveryNotFoundError:
+            raise HTTPException(404, "delivery not found") from None
+        except DeliveryNotCancellableError:
+            raise HTTPException(
+                409, "only a pending or retrying delivery can be cancelled"
+            ) from None
         return delivery.public()
 
     @app.post("/deliveries/{delivery_id}/replay", status_code=202, dependencies=protected)

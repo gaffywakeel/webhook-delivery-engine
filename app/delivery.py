@@ -28,6 +28,14 @@ class EndpointInactiveError(Exception):
     """The endpoint exists but is disabled, so nothing is sent."""
 
 
+class DeliveryNotFoundError(Exception):
+    """The delivery id does not exist."""
+
+
+class DeliveryNotCancellableError(Exception):
+    """The delivery already finished, so it cannot be cancelled."""
+
+
 TIMEOUT_SECONDS = 10
 MAX_RESPONSE_EXCERPT = 500
 
@@ -211,6 +219,9 @@ class DeliveryEngine:
 
     def attempt(self, delivery: Delivery) -> Delivery:
         """Make one delivery attempt and update status and schedule."""
+        if delivery.status == "cancelled":
+            # Cancelled by hand: never send, never log a new attempt.
+            return delivery
         endpoint = self.store.get_endpoint(delivery.endpoint_id)
         event = self.store.get_event(delivery.event_id)
         if endpoint is None or event is None:
@@ -251,7 +262,12 @@ class DeliveryEngine:
         )
         delivery.updated_at = self.clock()
 
-        if result.status_code is not None and 200 <= result.status_code < 300:
+        if delivery.status == "cancelled":
+            # Cancelled while this attempt was in flight. The attempt
+            # above is logged so history stays honest, but the cancel
+            # stands: no delivered mark and no retry is scheduled.
+            delivery.next_attempt_at = None
+        elif result.status_code is not None and 200 <= result.status_code < 300:
             delivery.status = "delivered"
             delivery.next_attempt_at = None
         elif retry_policy.is_exhausted(len(delivery.attempts), self.max_attempts):
@@ -282,6 +298,27 @@ class DeliveryEngine:
         for delivery in due:
             self.attempt(delivery)
         return due
+
+    def cancel(self, delivery_id: str) -> Delivery:
+        """Cancel a delivery that has not finished yet.
+
+        Only pending and retrying deliveries can be cancelled: they
+        are the ones still waiting to be sent, so cancelling stops
+        every future attempt and clears the retry schedule. A
+        delivered, dead letter or already cancelled delivery raises
+        DeliveryNotCancellableError, since there is nothing left to
+        stop. The attempt log is kept as it was. A cancelled delivery
+        can still be replayed, which sends a fresh linked delivery.
+        """
+        delivery = self.store.get_delivery(delivery_id)
+        if delivery is None:
+            raise DeliveryNotFoundError(delivery_id)
+        if delivery.status not in ("pending", "retrying"):
+            raise DeliveryNotCancellableError(delivery_id)
+        delivery.status = "cancelled"
+        delivery.next_attempt_at = None
+        delivery.updated_at = self.clock()
+        return self.store.save_delivery(delivery)
 
     def replay(self, delivery_id: str) -> Delivery | None:
         """Replay a delivery as a fresh delivery linked to the original.
