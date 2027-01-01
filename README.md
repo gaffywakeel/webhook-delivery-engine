@@ -33,8 +33,10 @@ Built with Python and FastAPI. No dashboard yet. API only for now.
    attempts: an exhausted delivery still dead letters.
 6. Any delivery can be replayed. Replay creates a fresh delivery linked
    to the original with `replay_of`, so the old log is never rewritten.
-   A delivery that is still waiting can also be cancelled, which stops
-   every future attempt without touching its log.
+   Dead letters can also be replayed in bulk, oldest first, once the
+   receiver is fixed. A delivery that is still waiting can also be
+   cancelled, which stops every future attempt without touching its
+   log.
 
 Publishing accepts an `Idempotency-Key` header. Repeating the same key
 returns the first event and sends nothing new, so a retried publish from
@@ -94,6 +96,7 @@ The body is canonical JSON with sorted keys:
 | POST | `/deliveries/{id}/cancel` | Stop a pending or retrying delivery for good |
 | POST | `/deliveries/{id}/replay` | Replay as a fresh linked delivery |
 | GET | `/dead-letters` | Deliveries that ran out of retries, filter with `?endpoint_id=`, paged with `?limit=` and `?offset=` |
+| POST | `/dead-letters/replay` | Replay dead letters in bulk, oldest first, capped with `?limit=`, narrowed with `?endpoint_id=` |
 | GET | `/stats` | Summary counts: endpoints, events, deliveries by status, attempts |
 | POST | `/worker/run-due` | Attempt every retry that is due now |
 
@@ -145,6 +148,40 @@ flight, that attempt is still logged when it returns, but the
 cancel stands and no retry is scheduled. A cancelled delivery can
 still be replayed if you change your mind, which sends a fresh
 linked delivery and leaves the cancelled one as it was.
+
+`POST /dead-letters/replay` replays dead letters in bulk after a
+receiver is fixed, so you do not have to replay them one by one.
+It takes the oldest dead letters first, up to `limit` of them
+(default 50, min 1, max 200, out of range is a 422), and
+`endpoint_id` narrows the set to one endpoint, intersecting with
+the dead letter state exactly like `GET /dead-letters`. An unknown
+`endpoint_id`, or no dead letters at all, is a 202 with
+`{"replayed": 0, "deliveries": []}`, not an error. Only
+`dead_letter` deliveries are picked: pending, retrying, delivered
+and cancelled ones are never sent by this route.
+
+Each replay is exactly a single replay. The original stays
+`dead_letter` with its log untouched, a fresh delivery linked by
+`replay_of` is attempted right away, and signing, the SSRF guard
+and the retry rules are unchanged, so a fresh delivery that fails
+retries or dead letters again on its own schedule. The set is read
+once when the call starts, so a fresh delivery that fails straight
+back into dead letter is not picked up again by the same call.
+The response is `{"replayed": <count>, "deliveries": [...]}` with
+the fresh public deliveries in the order they were replayed, and
+never a secret. Like every route except `/health`, it needs the
+API key when one is set.
+
+Two things follow from the originals staying in dead letter.
+Calling it again replays the same oldest originals again, so check
+the dead letter list before a second call and use `limit` and
+`endpoint_id` to scope each call. And the endpoint state is
+handled the way a single replay handles it today: a disabled
+endpoint still gets the replay, since replay is a manual action
+and does not check the active flag, while a deleted endpoint
+cannot be sent to, so its fresh delivery dead letters at once with
+no attempt logged and nothing sent. That fresh row then sits in
+the dead letter list next to its original.
 
 `GET /stats` returns one summary of the whole store, counts only,
 no secrets or payloads:
@@ -302,7 +339,7 @@ curl -X POST localhost:8000/events \
 .venv/bin/python -m pytest -q
 ```
 
-139 tests cover signing (round trip, tampered body, wrong secret, stale
+151 tests cover signing (round trip, tampered body, wrong secret, stale
 timestamp, malformed header), the retry schedule (doubling, cap,
 jitter bounds, exhaustion), `Retry-After` handling (a 429 or 503 ask
 later than backoff winning in seconds and HTTP date form, a smaller
@@ -339,7 +376,16 @@ the worker sending nothing more, a pending delivery never sent,
 unknown id 404, delivered, dead letter and already cancelled 409,
 API key, no secret in the response, the cancel surviving a SQLite
 restart, a cancel landing mid attempt still standing, and replay
-of a cancelled delivery sending a fresh linked one), replay plus
+of a cancelled delivery sending a fresh linked one), bulk dead
+letter replay (oldest first with fresh linked deliveries and
+originals untouched, the limit cap, the default limit of 50 and
+out of range limits, the `endpoint_id` filter and an unknown id
+as an empty result, only dead letters sent with every other
+status left alone, an empty set as replayed 0, API key, a deleted
+endpoint dead lettering its fresh delivery without sending, an
+inactive endpoint still receiving the replay, a fresh failure
+dead lettering again without the same call looping, and the bulk
+replay surviving a SQLite restart), replay plus
 dead letter behaviour,
 SQLite persistence
 across restarts (endpoints, events, attempt logs, retry schedules,
