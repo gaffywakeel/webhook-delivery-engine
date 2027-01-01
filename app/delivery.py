@@ -334,3 +334,42 @@ class DeliveryEngine:
         )
         self.attempt(fresh)
         return fresh
+
+    def replay_dead_letters(
+        self, limit: int = 50, endpoint_id: str | None = None
+    ) -> list[Delivery]:
+        """Replay dead letter deliveries in bulk, oldest first.
+
+        Each one goes through replay(), so bulk and single replay
+        behave exactly the same: the original stays dead_letter with
+        its log untouched, a fresh delivery linked by replay_of is
+        attempted right away, and signing, SSRF and retry rules are
+        unchanged. That also means a disabled endpoint still gets
+        the replay, like a single replay, while a deleted endpoint
+        makes the fresh delivery dead letter at once with no attempt
+        logged and nothing sent.
+
+        The matching set is read once, up front, capped at limit and
+        narrowed to one endpoint when endpoint_id is given, the same
+        filter as the dead letter list. Fresh deliveries created by
+        this call are never picked up by it, even when one fails
+        straight back into dead letter. Only rows still in
+        dead_letter when their turn comes are replayed, so nothing
+        pending, retrying, delivered or cancelled is ever sent.
+        An empty match is an empty list, not an error.
+        """
+        rows, _total = self.store.list_deliveries_page(
+            status="dead_letter",
+            endpoint_id=endpoint_id,
+            limit=limit,
+            offset=0,
+        )
+        fresh_deliveries = []
+        for original in rows:
+            current = self.store.get_delivery(original.id)
+            if current is None or current.status != "dead_letter":
+                continue
+            fresh = self.replay(original.id)
+            if fresh is not None:
+                fresh_deliveries.append(fresh)
+        return fresh_deliveries

@@ -299,6 +299,26 @@ def create_app(
         page_headers(response, total, limit, offset)
         return [d.public() for d in rows]
 
+    @app.post("/dead-letters/replay", status_code=202, dependencies=protected)
+    def replay_dead_letters(
+        endpoint_id: str | None = None,
+        limit: int = Query(default=50, ge=1, le=200),
+    ):
+        """Replay dead letters in bulk, oldest first.
+
+        Same semantics as replaying one delivery by hand: originals
+        stay dead_letter untouched and each fresh delivery is linked
+        by replay_of and attempted right away. The limit caps how
+        many one call sends, and endpoint_id narrows the set to one
+        endpoint, like the dead letter list. No matches is a 202
+        with replayed 0, not an error.
+        """
+        fresh = engine.replay_dead_letters(limit=limit, endpoint_id=endpoint_id)
+        return {
+            "replayed": len(fresh),
+            "deliveries": [d.public() for d in fresh],
+        }
+
     # Stats -----------------------------------------------------------
     @app.get("/stats", dependencies=protected)
     def stats():
