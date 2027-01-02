@@ -139,6 +139,16 @@ def create_app(
             raise HTTPException(404, "endpoint not found")
         return endpoint.public()
 
+    @app.get("/endpoints/{endpoint_id}/stats", dependencies=protected)
+    def endpoint_stats(endpoint_id: str):
+        """Delivery counts for this endpoint only, by status, plus
+        its attempt total and last delivered and attempt times.
+        Counts and times only, never the secret."""
+        result = store.endpoint_stats(endpoint_id)
+        if result is None:
+            raise HTTPException(404, "endpoint not found")
+        return result
+
     @app.patch("/endpoints/{endpoint_id}", dependencies=protected)
     def patch_endpoint(endpoint_id: str, body: EndpointPatch):
         endpoint = store.get_endpoint(endpoint_id)

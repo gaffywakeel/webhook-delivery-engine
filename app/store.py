@@ -615,3 +615,61 @@ class Store:
                 },
                 "attempts": {"total": attempts},
             }
+
+    def endpoint_stats(self, endpoint_id: str) -> dict | None:
+        """Summary counts for one endpoint, or None for an unknown id.
+
+        Only this endpoint's deliveries are counted, read under one
+        lock so the numbers agree with each other. Every delivery
+        status is present, zero filled when nothing is in that state.
+        last_attempt_at is the newest attempt time across this
+        endpoint's deliveries, and last_delivered_at is when the most
+        recent delivered delivery succeeded: its newest attempt time,
+        or its updated_at if it somehow has no logged attempt. Either
+        one is None when there is nothing of that kind yet. Counts
+        and times only, never the secret. Works
+        the same in memory and with SQLite, since persisted rows are
+        loaded into memory at startup."""
+        with self._lock:
+            if endpoint_id not in self.endpoints:
+                return None
+            by_status = {status: 0 for status in DELIVERY_STATUSES}
+            total = 0
+            attempts = 0
+            last_attempt_at: datetime | None = None
+            last_delivered_at: datetime | None = None
+            for delivery in self.deliveries.values():
+                if delivery.endpoint_id != endpoint_id:
+                    continue
+                total += 1
+                if delivery.status in by_status:
+                    by_status[delivery.status] += 1
+                attempts += len(delivery.attempts)
+                for attempt in delivery.attempts:
+                    if (
+                        last_attempt_at is None
+                        or attempt.attempted_at > last_attempt_at
+                    ):
+                        last_attempt_at = attempt.attempted_at
+                if delivery.status == "delivered":
+                    delivered_at = (
+                        max(a.attempted_at for a in delivery.attempts)
+                        if delivery.attempts
+                        else delivery.updated_at
+                    )
+                    if last_delivered_at is None or delivered_at > last_delivered_at:
+                        last_delivered_at = delivered_at
+            return {
+                "endpoint_id": endpoint_id,
+                "deliveries": {
+                    "total": total,
+                    "by_status": by_status,
+                },
+                "attempts": {"total": attempts},
+                "last_delivered_at": (
+                    last_delivered_at.isoformat() if last_delivered_at else None
+                ),
+                "last_attempt_at": (
+                    last_attempt_at.isoformat() if last_attempt_at else None
+                ),
+            }
