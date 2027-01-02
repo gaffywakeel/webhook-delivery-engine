@@ -84,6 +84,7 @@ The body is canonical JSON with sorted keys:
 | POST | `/endpoints` | Register an endpoint, returns the secret once |
 | GET | `/endpoints` | List endpoints, no secrets, filter with `?active=true` or `?active=false`, paged with `?limit=` and `?offset=` |
 | GET | `/endpoints/{id}` | One endpoint |
+| GET | `/endpoints/{id}/stats` | Delivery counts by status for this endpoint only, attempt total, last delivered and attempt times |
 | PATCH | `/endpoints/{id}` | Enable, disable, or change event types |
 | POST | `/endpoints/{id}/rotate-secret` | Replace the signing secret, returns the new one once with the endpoint id |
 | POST | `/endpoints/{id}/test` | Send one signed test delivery to this endpoint only |
@@ -202,6 +203,36 @@ All five delivery statuses are always present, zero filled when
 nothing is in that state, so a client never has to guess whether a
 missing key means zero. Like every route except `/health`, it
 needs the API key when one is set.
+
+`GET /endpoints/{id}/stats` is the same idea narrowed to one
+endpoint, for checking whether one receiver is healthy without
+reading its whole delivery log. Only that endpoint's deliveries are
+counted, all five statuses zero filled, with its attempt total and
+the times of its last successful delivery and its last attempt of
+any kind:
+
+```json
+{
+  "endpoint_id": "ep_...",
+  "deliveries": {
+    "total": 6,
+    "by_status": {"pending": 1, "delivered": 2, "retrying": 1, "dead_letter": 1, "cancelled": 1}
+  },
+  "attempts": {"total": 7},
+  "last_delivered_at": "2027-01-02T11:00:00+00:00",
+  "last_attempt_at": "2027-01-02T12:00:00+00:00"
+}
+```
+
+`last_delivered_at` is when the most recent delivered delivery
+succeeded and `last_attempt_at` is the newest attempt time, so a
+later failed attempt moves only the second one. Each is `null`
+when there is nothing of that kind yet, for example on a fresh
+endpoint. An unknown or deleted endpoint id is a 404. Counts and
+times only, never the secret, and like `/stats` it needs the API
+key when one is set. With SQLite persistence on, the counts and
+times are the same after a restart, since they are read from the
+persisted deliveries and attempt logs.
 
 Set `WEBHOOK_API_KEY` in the environment to require an `X-API-Key`
 header on every route except `/health`. Leave it unset only for local
@@ -339,7 +370,7 @@ curl -X POST localhost:8000/events \
 .venv/bin/python -m pytest -q
 ```
 
-151 tests cover signing (round trip, tampered body, wrong secret, stale
+159 tests cover signing (round trip, tampered body, wrong secret, stale
 timestamp, malformed header), the retry schedule (doubling, cap,
 jitter bounds, exhaustion), `Retry-After` handling (a 429 or 503 ask
 later than backoff winning in seconds and HTTP date form, a smaller
@@ -359,6 +390,11 @@ the old, persistence across a SQLite restart, API key, unknown
 endpoint, list and get never exposing it), the stats summary (empty
 store all zeros, a mixed store counted exactly with no secret in
 the response, API key, counts
+surviving a SQLite restart), per endpoint stats (empty and pending
+only endpoints zero filled with null times, mixed statuses counted
+exactly with the last delivered time unmoved by a later failed
+attempt, isolation from other endpoints, unknown and deleted ids
+404, API key, no secret in the response, counts and times
 surviving a SQLite restart), endpoint list pagination (empty list,
 default page, paging with no overlap or gap and no secrets, active
 filter combined with paging, invalid limit, offset and active
